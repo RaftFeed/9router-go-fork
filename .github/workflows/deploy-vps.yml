@@ -1,0 +1,156 @@
+name: Deploy VPS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two deploys to the same VPS must never overlap: the second would rebuild the
+# image while the first is still polling its health probe, and the rollback trap
+# of one run would restore a git ref under the other. cancel-in-progress stays
+# false on purpose — a deploy that already began must reach its own
+# pass-or-rollback conclusion, not be killed mid-`up`.
+concurrency:
+  group: deploy-vps-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      # web/dist must exist before any Go package compiles: web/embed.go is a
+      # //go:embed all:dist directive and has nothing to embed otherwise.
+      - name: Build Web SPA
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  deploy:
+    name: Deploy to VPS
+    needs: [verify]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Configure SSH
+        env:
+          VPS_DEPLOY_KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "${VPS_DEPLOY_KEY}" > ~/.ssh/id_ed25519
+          printf '%s\n' "${VPS_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+
+      # Everything that identifies the run is passed through the environment and
+      # forwarded to the remote script as an argument, never interpolated into
+      # the run: block: a secret or a ref inlined there would be visible in the
+      # log and, for a branch name, executable.
+      - name: Deploy exact commit to VPS
+        env:
+          TARGET_SHA: ${{ github.sha }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          set -euo pipefail
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              "${VPS_USER}@${VPS_HOST}" bash -s -- "${TARGET_SHA}" <<'REMOTE'
+          # `set -x` is deliberately absent: the probe loop would echo the same
+          # three lines sixty times, burying the one line that matters.
+          set -euo pipefail
+
+          TARGET_SHA="$1"
+          REPO_DIR=/home/ubuntu/9router-go
+          COMPOSE_FILE=/data/coolify/services/hslpmuhtbuv7sodmbfofhgtz/docker-compose.yml
+          IMAGE=local/9router-go:latest
+          ROLLBACK_IMAGE=local/9router-go:rollback
+          HEALTH_URL=http://127.0.0.1:20128/api/health
+
+          PREV_SHA=$(git -C "$REPO_DIR" rev-parse HEAD)
+          echo "previous commit: $PREV_SHA"
+          echo "target commit:   $TARGET_SHA"
+
+          # Keep the image that is currently running so a failed build can put
+          # it back without rebuilding. A first-ever deploy has no image yet,
+          # and that is not an error.
+          docker image inspect "$IMAGE" >/dev/null 2>&1 \
+            && docker tag "$IMAGE" "$ROLLBACK_IMAGE" || true
+
+          ROLLED_BACK=0
+          rollback() {
+            if [ "$ROLLED_BACK" = 1 ]; then
+              return
+            fi
+            ROLLED_BACK=1
+            echo "deploy of $TARGET_SHA failed; rolling back to $PREV_SHA"
+            git -C "$REPO_DIR" checkout -B main "$PREV_SHA"
+            if docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
+              docker tag "$ROLLBACK_IMAGE" "$IMAGE"
+            fi
+            sudo docker compose -f "$COMPOSE_FILE" up -d --no-build 9router || true
+            echo "---- last 40 log lines ----"
+            docker logs --tail 40 9router-hslpmuhtbuv7sodmbfofhgtz || true
+            exit 1
+          }
+          trap rollback ERR
+
+          git -C "$REPO_DIR" fetch origin main
+          git -C "$REPO_DIR" checkout -B main "$TARGET_SHA"
+
+          sudo docker compose -f "$COMPOSE_FILE" up -d --build 9router
+
+          # The container reports healthy only once it has bound the port and
+          # opened the database; a `up -d` that returned is the build starting,
+          # not the gateway serving.
+          READY=0
+          for attempt in $(seq 1 30); do
+            if curl -fsS "$HEALTH_URL" >/dev/null; then
+              READY=1
+              echo "health check passed on attempt $attempt"
+              break
+            fi
+            echo "health check attempt $attempt/30 not ready yet; sleeping 2s"
+            sleep 2 || true
+          done
+
+          if [ "$READY" != 1 ]; then
+            echo "health check did not pass within 60s after deploy"
+            rollback
+          fi
+
+          trap - ERR
+          echo "deploy of $TARGET_SHA is live"
+          REMOTE
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519 ~/.ssh/known_hosts
