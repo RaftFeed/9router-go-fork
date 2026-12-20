@@ -5,6 +5,7 @@
 - Test models through the gateway independently of client defaults. John remains on Hydrogen for chat and video.
 
 ## Deployment
+- After every upstream sync, verify that `Deploy site` stays disabled on this fork. Run `gh api repos/RaftFeed/9router-go/actions/workflows/pages.yml --jq .state` and expect `disabled_manually`. Check for renamed or replacement Pages workflows and verify those are disabled too. Keep CI and lint enabled.
 - A push to main runs .github/workflows/deploy-vps.yml. Build the web app with Bun, then run go vet ./... and go test ./... with the pinned toolchain before deployment.
 - Coolify builds local/9router-go:latest from the VPS checkout. Keep GO_VERSION in both the saved and rendered Compose build arguments aligned with scripts/go-version.sh.
 - Preserve the running image as local/9router-go:rollback and back up the persistent SQLite database before upgrades. Check /api/health, /api/version, the running image ID and direct model responses after rollout.
