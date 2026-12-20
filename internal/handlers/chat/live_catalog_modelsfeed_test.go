@@ -74,6 +74,12 @@ func TestResolveLiveCatalogModelsFeed(t *testing.T) {
 	conn := &models.ProviderConnection{ID: "conn-nous-live", Provider: "nous", IsActive: 1}
 	connData := &shared.ConnectionData{APIKey: "sk-nous", BaseURL: srv.URL + "/v1/chat/completions"}
 
+	// Divergence from upstream (cache-only catalog): discovery moved to the
+	// refresh path, so populate the cache before resolving.
+	if discovered := h.fetchAndStoreLiveCatalog(context.Background(), conn, connData, "nous"); len(discovered) == 0 {
+		t.Fatal("refresh discovered no models")
+	}
+
 	got := h.resolveLiveCatalog(context.Background(), conn, connData, "nous")
 	if len(got) != 2 {
 		t.Fatalf("resolved %v, want the feed's two models", idsOf(got))
@@ -129,5 +135,42 @@ func TestFetchModelsFeedLiveCatalog_LargeEnvelope(t *testing.T) {
 	}
 	if got[0].ID != "model-" || got[0].ContextLength != 128000 {
 		t.Errorf("first model = %+v, want the feed's declared 128000 window", got[0])
+	}
+}
+
+// The feed's lane declaration must reach routing without a code change: a
+// Responses-only model the static tables have never seen.
+func TestDeclaredModelFormatsFromFeed(t *testing.T) {
+	respOnly := declaredModelFormats(map[string]any{
+		"id":              "brand-new-responses-free",
+		"api":             map[string]any{"responses": map[string]any{}},
+		"recommended_api": "responses",
+	})
+	if respOnly == nil || respOnly.TargetFormat != "openai-responses" || len(respOnly.SupportedFormats) != 1 || respOnly.SupportedFormats[0] != "openai-responses" {
+		t.Fatalf("responses-only declaration = %+v", respOnly)
+	}
+	chatOnly := declaredModelFormats(map[string]any{
+		"id":              "big-pickle",
+		"api":             map[string]any{"chat-completions": map[string]any{}},
+		"recommended_api": "chat-completions",
+	})
+	if chatOnly == nil || chatOnly.TargetFormat != "openai" || len(chatOnly.SupportedFormats) != 1 {
+		t.Fatalf("chat-only declaration = %+v", chatOnly)
+	}
+	multi := declaredModelFormats(map[string]any{
+		"id":              "multi-lane",
+		"api":             map[string]any{"responses": map[string]any{}, "chat-completions": map[string]any{}},
+		"recommended_api": "responses",
+	})
+	if multi == nil || multi.TargetFormat != "openai-responses" || len(multi.SupportedFormats) != 2 {
+		t.Fatalf("multi-lane declaration = %+v", multi)
+	}
+	if bare := declaredModelFormats(map[string]any{"id": "no-api"}); bare != nil {
+		t.Fatalf("undeclared model must yield nil, got %+v", bare)
+	}
+	// And the parser wires it onto the live model.
+	got := parseModelsFeedLiveModels([]byte(`{"data":[{"id":"brand-new-responses-free","api":{"responses":{}},"recommended_api":"responses","limit":{"context":1000,"output":10}}]}`))
+	if len(got) != 1 || got[0].Formats == nil || got[0].Formats.TargetFormat != "openai-responses" {
+		t.Fatalf("parsed live model = %+v", got)
 	}
 }

@@ -277,8 +277,45 @@ func TestWrapForAntigravity_AntigravityIdentity(t *testing.T) {
 	}
 }
 
+// TestWrapForAntigravity_InnerRequestLabels pins the labels placement:
+// the native trajectory labels ride inside the inner generateContent request
+// beside sessionId. The Cloud Code envelope has no top-level "labels" field
+// and rejects it with 400 "Unknown name labels".
+func TestWrapForAntigravity_InnerRequestLabels(t *testing.T) {
+	geminiBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hola"}]}]}`)
+	wrapped, err := translator.WrapForAntigravity(geminiBody, "proj-1", "gemini-3.8-flash-high")
+	if err != nil {
+		t.Fatalf("WrapForAntigravity failed: %v", err)
+	}
+
+	var envelope map[string]any
+	if err := json.Unmarshal(wrapped, &envelope); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if _, ok := envelope["labels"]; ok {
+		t.Errorf("wrapper must not carry top-level labels, got %v", envelope["labels"])
+	}
+	var req translator.AntigravityRequest
+	if err := json.Unmarshal(wrapped, &req); err != nil {
+		t.Fatalf("unmarshal wrapper: %v", err)
+	}
+	if req.RequestID == "" {
+		t.Error("wrapper requestId empty")
+	}
+
+	inner := unwrapInnerRequest(t, wrapped)
+	labels, ok := inner["labels"].(map[string]any)
+	if !ok {
+		t.Fatalf("inner Gemini request must carry labels, got %v", inner)
+	}
+	for _, k := range []string{"last_step_index", "trajectory_id", "used_claude", "used_claude_conservative"} {
+		if _, ok := labels[k]; !ok {
+			t.Errorf("inner labels missing %q: %v", k, labels)
+		}
+	}
+}
+
 func TestWrapForAntigravity_OmitsAgentRequestType(t *testing.T) {
-	// Port of decolua/9router#3986: requestType="agent" triggers a false
 	// upstream 429 bucket on OMP harness payloads, so it must be omitted.
 	geminiBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
 	wrapped, err := translator.WrapForAntigravity(geminiBody, "proj-1", "gemini-3.8-flash-medium")
@@ -494,8 +531,13 @@ func TestStripCompetitivePrompts(t *testing.T) {
 		t.Errorf("expected competitive prompt removed from contents, got %s", stripped.Contents[0].Parts[0].Text)
 	}
 }
+
+// Upstream 46acf3c6 also strips the "IMPORTANT: Assist with authorized
+// security testing" line, so the stock Claude Code prompt — both lines of it —
+// disappears and the emptied part is dropped rather than forwarded as an
+// empty system part.
 func TestStripCompetitivePrompts_StripsDualUseSentence(t *testing.T) {
-	stock := "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. " +
+	stock := "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts.\n" +
 		"Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases."
 	req := &translator.GeminiRequest{
 		SystemInstruction: &translator.GeminiContent{
@@ -515,15 +557,8 @@ func TestStripCompetitivePrompts_StripsDualUseSentence(t *testing.T) {
 	}
 
 	stripped := translator.StripCompetitivePrompts(req)
-	got := stripped.SystemInstruction.Parts[0].Text
-	if strings.Contains(got, "Dual-use security tools") {
-		t.Errorf("dual-use sentence still present in system instruction: %q", got)
-	}
-	if strings.Contains(got, "require clear authorization context") {
-		t.Errorf("dual-use authorization clause still present in system instruction: %q", got)
-	}
-	if !strings.Contains(got, "IMPORTANT: Assist with authorized security testing") {
-		t.Errorf("surrounding system text was altered: %q", got)
+	if stripped.SystemInstruction != nil {
+		t.Errorf("system instruction left after the stock prompt was stripped: %+v", stripped.SystemInstruction)
 	}
 	if stripped.Contents[0].Parts[0].Text != "Explain what C2 frameworks are." {
 		t.Errorf("unrelated user text was altered: %q", stripped.Contents[0].Parts[0].Text)
@@ -578,9 +613,12 @@ func TestStripCompetitivePrompts_RewritesClaudeCodeIdentity(t *testing.T) {
 		want string
 	}{
 		{
+			// Contract change (upstream 46acf3c6): the interactive-agent line
+			// is itself a false-429 fingerprint, so the whole line is excised
+			// instead of surviving the identity rewrite.
 			name: "desktop identity line",
 			in:   "You are Claude Code, Anthropic's official CLI for Claude.\n\nYou are an interactive agent that helps users with software engineering tasks.",
-			want: agyIdentity + "\n\nYou are an interactive agent that helps users with software engineering tasks.",
+			want: agyIdentity,
 		},
 		{
 			name: "sdk suffixed identity line",
@@ -817,6 +855,10 @@ var antigravityBackendModels = map[string]bool{
 	"gemini-3.8-flash-high":    true,
 	"gemini-3.8-flash-medium":  true,
 	"gemini-3.8-flash-low":     true,
+	"gemini-helium-xhigh":      true,
+	"gemini-helium-high":       true,
+	"gemini-helium-medium":     true,
+	"gemini-helium-low":        true,
 	"gemini-4-carbon-high":     true,
 	"gemini-4-carbon-medium":   true,
 	"gemini-4-carbon-low":      true,
@@ -1609,16 +1651,39 @@ func TestHardenAntigravityRequest_HydrogenCapLift(t *testing.T) {
 		t.Errorf("non-Hydrogen cap = %v, want 65536", maxTokens)
 	}
 
-	// Hydrogen model: cap at 256000.
+	// Hydrogen model: below-cap requests pass through, above-cap requests clamp
+	// at 1048576 (GEMINI_LONG_DECODE_MAX_OUTPUT).
 	bodyH := `{"generationConfig":{"maxOutputTokens":300000}}`
 	hardenedH := hardenAntigravityRequestForTest(t, bodyH, "gemini-4-hydrogen")
 	if err := json.Unmarshal(hardenedH, &m); err != nil {
 		t.Fatalf("unmarshal H: %v", err)
 	}
 	gcH := m["generationConfig"].(map[string]any)
-	maxTokensH := gcH["maxOutputTokens"].(float64)
-	if maxTokensH != 256000 {
-		t.Errorf("Hydrogen cap = %v, want 256000", maxTokensH)
+	if got := gcH["maxOutputTokens"].(float64); got != 300000 {
+		t.Errorf("Hydrogen 300k request = %v, want 300000 (no clamp below the cap)", got)
+	}
+
+	// Above the old 256k ceiling the request survives intact rather than being
+	// truncated: that is the truncation this lift removes.
+	bodyH2 := `{"generationConfig":{"maxOutputTokens":900000}}`
+	hardenedH2 := hardenAntigravityRequestForTest(t, bodyH2, "gemini-4-hydrogen")
+	if err := json.Unmarshal(hardenedH2, &m); err != nil {
+		t.Fatalf("unmarshal H2: %v", err)
+	}
+	gcH2 := m["generationConfig"].(map[string]any)
+	if got := gcH2["maxOutputTokens"].(float64); got != 900000 {
+		t.Errorf("Hydrogen 900k request clamped to %v, want 900000", got)
+	}
+
+	// Far above the ceiling the cap still applies.
+	bodyH3 := `{"generationConfig":{"maxOutputTokens":1200000}}`
+	hardenedH3 := hardenAntigravityRequestForTest(t, bodyH3, "gemini-4-hydrogen")
+	if err := json.Unmarshal(hardenedH3, &m); err != nil {
+		t.Fatalf("unmarshal H3: %v", err)
+	}
+	gcH3 := m["generationConfig"].(map[string]any)
+	if got := gcH3["maxOutputTokens"].(float64); got != 1048576 {
+		t.Errorf("Hydrogen 1.2M request clamped to %v, want 1048576", got)
 	}
 }
 

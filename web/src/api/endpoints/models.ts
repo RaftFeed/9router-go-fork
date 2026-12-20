@@ -1,4 +1,10 @@
-import type { CustomModelBatchEntry, ModelCaps, ModelDeprecationMap } from '../types'
+import type {
+  CustomModelBatchEntry,
+  ModelCaps,
+  ModelDeprecationMap,
+  ModelInventoryProvider,
+  ModelRouteCheck,
+} from '../types'
 import { request } from '../runtime'
 
 const modelsEndpoints = {
@@ -16,6 +22,23 @@ const modelsEndpoints = {
       `/api/models/caps?provider=${encodeURIComponent(provider)}`
     ),
   getDisabledModels: () => request<Record<string, unknown>>('/api/models/disabled'),
+  /**
+   * The Models page's inventory: every model the gateway can publish on
+   * /v1/models, grouped by provider, with the operator's on/off state already
+   * resolved. The server builds it from the same listing the endpoint serves,
+   * so the page cannot drift from what clients actually see.
+   */
+  getModelInventory: () =>
+    request<{ providers: ModelInventoryProvider[] }>('/api/models/inventory'),
+  /**
+   * The ids GET /v1/models?connected=1 publishes right now: combos plus models
+   * of providers with an active connection or no-auth lane. The CLI tools form
+   * suggests these so operators do not pick an id dispatch cannot route.
+   */
+  getRoutableModels: () => request<{ models: string[] }>('/api/models/routable'),
+  /** Advisory pre-flight verdict for one model id. */
+  checkModelRoute: (id: string) =>
+    request<ModelRouteCheck>(`/api/models/route-check?id=${encodeURIComponent(id)}`),
   saveCustomModel: (key: string, value: unknown) =>
     request<{ success: boolean }>('/api/models/custom', {
       method: 'POST',
@@ -161,6 +184,16 @@ const modelsEndpoints = {
   syncProviderModels: (provider?: string) =>
     request<{ success: boolean; provider: string; synced: number; failed: number; revived: number; lastError?: string }>(
       `/api/models/sync${provider ? `?provider=${encodeURIComponent(provider)}` : ''}`,
+      { method: 'POST' },
+    ),
+  /**
+   * Triggers live-catalog discovery for a provider (or every provider with a
+   * resolver when omitted) without the deprecation reconcile the sync runs.
+   * The cache-only /v1/models serves the refreshed list immediately.
+   */
+  refreshLiveCatalog: (provider?: string) =>
+    request<{ success: boolean; refreshed: number; failed: number; skipped: number }>(
+      `/api/models/live-catalog/refresh${provider ? `?provider=${encodeURIComponent(provider)}` : ''}`,
       { method: 'POST' },
     ),
   /**

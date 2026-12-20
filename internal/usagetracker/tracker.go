@@ -49,6 +49,11 @@ type RecentRequest struct {
 	// must not present one as the other.
 	LatencyMs   int64  `json:"latencyMs,omitempty"`
 	LoopWarning string `json:"loopWarning,omitempty"`
+	// RequestID is the requestDetails primary key of a completed request, so
+	// the dashboard can link a ring entry to its routing explain endpoint
+	// (GET /api/routing/decisions/{requestId}). History-rehydrated entries
+	// have no stored detail id and leave it empty.
+	RequestID string `json:"requestId,omitempty"`
 }
 
 // StreamPayload represents the payload sent over SSE on /api/usage/stream.
@@ -248,12 +253,16 @@ func (t *Tracker) PushRecent(req RecentRequest, repo *db.Repo) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// Prepend to ring
-	if len(t.recentRing) >= ringCap {
-		t.recentRing = append([]RecentRequest{req}, t.recentRing[:ringCap-1]...)
-	} else {
-		t.recentRing = append([]RecentRequest{req}, t.recentRing...)
+	// Prepend to ring. Once the ring is at capacity the existing entries shift
+	// one slot down inside the same backing array and the oldest falls off the
+	// tail, so a steady-state push allocates nothing: the previous form built a
+	// fresh 50-entry slice per request and copied every entry into it, on the
+	// path every completed request takes.
+	if len(t.recentRing) < ringCap {
+		t.recentRing = append(t.recentRing, RecentRequest{})
 	}
+	copy(t.recentRing[1:], t.recentRing[:len(t.recentRing)-1])
+	t.recentRing[0] = req
 
 	t.scheduleBroadcastLocked(repo)
 }

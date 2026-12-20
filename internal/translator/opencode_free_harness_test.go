@@ -22,7 +22,7 @@ type openCodeCLICapture struct {
 
 func loadOpenCodeCLICapture(t *testing.T) openCodeCLICapture {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/opencode-v232/capture.json")
+	raw, err := os.ReadFile("testdata/opencode-v264/capture.json")
 	if err != nil {
 		t.Fatalf("read capture fixture: %v", err)
 	}
@@ -51,17 +51,18 @@ func (c openCodeCLICapture) system() string {
 // by hand, which is exactly what the gate fingerprints.
 func TestOpenCodeHarnessMatchesCLICapture(t *testing.T) {
 	capture := loadOpenCodeCLICapture(t)
-	// The capture ran on this host, so it carries the host's persona and the
-	// date it ran on. Rendering with those values must be byte-identical.
+	// The capture ran in E:\cache\temp\opencode\clean264\work on 2026-12-18
+	// under CLI v2.6.4, so it carries that persona, date and model identity.
+	// Rendering with those values must be byte-identical.
 	persona := openCodePersona{
 		Platform: "win32",
-		CWD:      `E:\project\oc-cap\proj`,
+		CWD:      `E:\cache\temp\opencode\clean264\work`,
 		TmpDir:   `E:\cache\temp\opencode`,
 		Git:      "no",
 	}
-	now := time.Date(2026, time.November, 29, 12, 0, 0, 0, time.Local)
+	now := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.Local)
 
-	got := renderOpenCodeHarness(now, "Mock M", "mock", "m", persona)
+	got := renderOpenCodeHarness(now, "Muse Ember 1.1 Free", "opencode", "muse-ember-1.1-free", persona)
 	want := capture.system()
 	if got != want {
 		for i := 0; i < len(got) && i < len(want); i++ {
@@ -145,6 +146,26 @@ func TestOpenCodeHarnessRendersCurrentDateAndModel(t *testing.T) {
 	}
 }
 
+// The live gate refused a /workspace CWD with 429 FreeUsageLimitError on an
+// egress where /tmp/ocprobe answered 200 in the same minute (2026-11-30 A/B).
+// The capture test allows any CWD because a real CLI varies it; pin the
+// gateway's own persona so this regression cannot come back as a "neutral
+// path" cleanup.
+func TestOpenCodeFreePersonaCWDMatchesAcceptedGateProbe(t *testing.T) {
+	harness := renderOpenCodeHarness(time.Now(), "", openCodeHarnessProviderID, "hy4-flash-free", openCodeFreePersona)
+	for _, want := range []string{
+		"Working directory: /tmp/ocprobe",
+		"Workspace root folder: /tmp/ocprobe",
+	} {
+		if !strings.Contains(harness, want) {
+			t.Errorf("harness must carry %q; got %.400q", want, harness)
+		}
+	}
+	if strings.Contains(harness, "Working directory: /workspace") {
+		t.Error("harness CWD reverted to /workspace, which the live gate answers 429")
+	}
+}
+
 // Stripping Code Mode must not touch the harness bullets: they are part of
 // every genuine CLI prompt, and deleting them made the prefix diverge from a
 // real request at the third bullet.
@@ -153,7 +174,7 @@ func TestStripOpencodeCodeModeKeepsHarnessBullets(t *testing.T) {
 	stripped := stripOpencodeCodeMode(harness)
 
 	for _, want := range []string{
-		"- Prefer parallelizing independent tool calls.",
+		"- Run independent tool calls in parallel.",
 		"- Prefer dedicated tools over shell commands",
 		"- Use the write tool",
 		"- Use the edit tool",

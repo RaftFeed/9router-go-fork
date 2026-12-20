@@ -95,6 +95,7 @@ func (h *ChatHandler) fetchModelsFeedLiveCatalog(ctx context.Context, conn *mode
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		noteAuthFailure(conn.ID, resp.StatusCode)
 		return nil
 	}
 	// A gateway-shaped feed carries both data and models arrays; the measured
@@ -170,6 +171,7 @@ func parseModelsFeedLiveModels(body []byte) []LiveModel {
 			MaxOutput:           maxOut,
 			CompletionChat:      completionChat,
 			LimitsAuthoritative: ctxLen > 0 || maxOut > 0,
+			Formats:             declaredModelFormats(entry),
 		})
 	}
 	return out

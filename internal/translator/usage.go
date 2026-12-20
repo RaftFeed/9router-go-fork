@@ -52,6 +52,8 @@ func promptEstimateFor(sessionKey string) int {
 	if sessionKey == "" {
 		return 0
 	}
+	statesMu.Lock()
+	defer statesMu.Unlock()
 	est, ok := promptEstimates[sessionKey]
 	if !ok {
 		return 0
@@ -241,7 +243,7 @@ func SeedStreamState(sessionKey, model string) {
 		MessageId:      "",
 		Model:          model,
 		ToolCalls:      make(map[int]ToolCallState),
-		ToolArgBuffers: make(map[int]string),
+		ToolArgBuffers: make(map[int]*strings.Builder),
 	}
 }
 
@@ -307,4 +309,57 @@ func PromptEstimateFromContext(ctx context.Context) int {
 		return v
 	}
 	return 0
+}
+
+// PricingSeed is the (provider, model) pair the gateway prices a request
+// with — the pair the ledger's usageHistory row names.
+type PricingSeed struct {
+	Provider string
+	Model    string
+}
+
+// pricingSeedCtxKey carries the pricing pair from the forwarder that owns the
+// wire body to the response write-back, so the client-facing usage is stamped
+// with the same cost the ledger records.
+type pricingSeedCtxKey struct{}
+
+// WithPricingSeed stores the pricing pair on the request context. Empty
+// fields mean "no seed" and stamp nothing.
+func WithPricingSeed(ctx context.Context, provider, model string) context.Context {
+	return context.WithValue(ctx, pricingSeedCtxKey{}, PricingSeed{Provider: provider, Model: model})
+}
+
+// PricingSeedFromContext returns the seeded pair, or the zero value when none.
+func PricingSeedFromContext(ctx context.Context) PricingSeed {
+	if ctx == nil {
+		return PricingSeed{}
+	}
+	if v, ok := ctx.Value(pricingSeedCtxKey{}).(PricingSeed); ok {
+		return v
+	}
+	return PricingSeed{}
+}
+
+// SeedStreamPricing records the pair the ledger prices this stream with, so
+// the terminal usage block stamps the same cost the usageHistory row records.
+// Safe before the first chunk: it creates the session the same way
+// SeedStreamState does.
+func SeedStreamPricing(sessionKey, provider, model string) {
+	if sessionKey == "" || provider == "" || model == "" {
+		return
+	}
+	statesMu.Lock()
+	defer statesMu.Unlock()
+	pruneStaleStatesLocked()
+	state, ok := states[sessionKey]
+	if !ok {
+		state = &StreamState{
+			CreatedAt:      time.Now(),
+			ToolCalls:      make(map[int]ToolCallState),
+			ToolArgBuffers: make(map[int]*strings.Builder),
+		}
+		states[sessionKey] = state
+	}
+	state.PricingProvider = provider
+	state.PricingModel = model
 }

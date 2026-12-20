@@ -24,7 +24,55 @@ func NewEngine(detectors []string, action Action) *Engine {
 	if action == "" {
 		action = ActionLogOnly
 	}
-	return &Engine{detectors: detectors, action: action}
+	return &Engine{detectors: resolveDetectorNames(detectors), action: action}
+}
+
+// detectorGroups maps a detector name to the group it runs in. The detectors are
+// declared in three lists and the engine runs lists, so a request naming a single
+// detector has to be resolved to its list or it matches nothing.
+var detectorGroups = func() map[string]string {
+	out := map[string]string{}
+	for group, list := range map[string][]detector{
+		"pii":       piiDetectors,
+		"injection": injectionDetectors,
+		"secrets":   secretDetectors,
+	} {
+		for _, d := range list {
+			out[d.name] = group
+		}
+	}
+	return out
+}()
+
+// resolveDetectorNames widens what NewEngine accepts.
+//
+// The engine runs detector GROUPS — pii, injection, secrets — because the
+// detectors are declared in lists. An operator who names one detector, as the
+// settings surface invites them to, got an engine that ran nothing at all: the
+// name matched no group and every group's run was skipped. That is a silent
+// failure, the worst kind for a security policy, so a name is now resolved to the
+// group it belongs to and both spellings work.
+//
+// A group name passes through, and a name that is neither a group nor a known
+// detector passes through too, so an unknown spelling fails loudly elsewhere
+// rather than being quietly dropped here.
+func resolveDetectorNames(names []string) []string {
+	if len(names) == 0 {
+		return names
+	}
+	out := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, n := range names {
+		if group, ok := detectorGroups[n]; ok {
+			n = group
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	return out
 }
 
 // NewEngineWithCustom builds an engine with detector names, action, and custom patterns.
@@ -80,6 +128,15 @@ func (e *Engine) runs(name string) bool {
 // applied, so one decision covers the whole message and the audit log records
 // everything that matched rather than only what stopped it.
 func (e *Engine) Scan(text string) *Decision {
+	return e.scanWith(text, nil)
+}
+
+// scanWith is Scan with an optional restore set: values the inbound tap
+// already masked for this request are replaced with themselves on the way
+// out, so a reply that echoes one of them back is restored rather than
+// masked a second time (#2189). A value the provider produced on its own is
+// not in the set and stays masked.
+func (e *Engine) scanWith(text string, allow map[string]struct{}) *Decision {
 	if !e.Enabled() || text == "" {
 		return &Decision{Action: ActionAllow}
 	}
@@ -105,11 +162,23 @@ func (e *Engine) Scan(text string) *Decision {
 	if len(findings) == 0 {
 		return &Decision{Action: ActionAllow}
 	}
+	if e.action == ActionMask && len(allow) > 0 {
+		// The restore replaces the span with itself, so maskFindings writes
+		// the original value back and the text comes out unchanged.
+		for i, f := range findings {
+			if f.Start >= 0 && f.Start < f.End && f.End <= len(text) {
+				if _, ok := allow[text[f.Start:f.End]]; ok {
+					findings[i].Redacted = text[f.Start:f.End]
+				}
+			}
+		}
+	}
 
 	d := &Decision{Action: e.action, Findings: findings}
 	if e.action == ActionMask {
-		if mutated := maskFindings(text, findings); mutated != text {
+		if mutated, applied := maskFindings(text, findings); mutated != text {
 			d.Mutated = mutated
+			d.Masked = applied
 		}
 	}
 	return d
@@ -123,21 +192,29 @@ func (e *Engine) Scan(text string) *Decision {
 // the gateway does not understand. A non-object, non-array payload is scanned
 // as a plain string.
 func (e *Engine) ScanJSON(payload any) (any, *Decision) {
+	return e.ScanJSONAllow(payload, nil)
+}
+
+// ScanJSONAllow is ScanJSON with an optional restore set: values the inbound
+// tap masked for this request pass through the response tap unmasked (#2189).
+func (e *Engine) ScanJSONAllow(payload any, allow map[string]struct{}) (any, *Decision) {
 	if !e.Enabled() {
 		return payload, &Decision{Action: ActionAllow}
 	}
 
 	worst := ActionAllow
 	var all []Finding
+	var maskedValues []string
 	var mutated bool
 
 	var walk func(v any) any
 	walk = func(v any) any {
 		switch t := v.(type) {
 		case string:
-			d := e.Scan(t)
+			d := e.scanWith(t, allow)
 			worst = StrictestAction(worst, d.Action)
 			all = append(all, d.Findings...)
+			maskedValues = append(maskedValues, d.Masked...)
 			if d.WasMutated() {
 				mutated = true
 				return d.Mutated
@@ -154,14 +231,17 @@ func (e *Engine) ScanJSON(payload any) (any, *Decision) {
 				// then runs past the end of the shortened text.
 				if s, ok := val.(string); ok {
 					prefix := len(k) + len(": ")
-					d := e.Scan(k + ": " + s)
+					d := e.scanWith(k+": "+s, allow)
 					worst = StrictestAction(worst, d.Action)
 					findings, spans := splitMapFindings(prefix, d.Findings)
 					all = append(all, findings...)
+					// d.Masked already covers these spans from the joined scan;
+					// only the value-only re-mask's applied list is kept here.
 					if d.Action == ActionMask {
-						if masked := maskFindings(s, spans); masked != s {
+						if masked, applied := maskFindings(s, spans); masked != s {
 							mutated = true
 							t[k] = masked
+							maskedValues = append(maskedValues, applied...)
 						}
 					}
 					continue
@@ -183,7 +263,7 @@ func (e *Engine) ScanJSON(payload any) (any, *Decision) {
 	if len(all) == 0 {
 		return out, &Decision{Action: ActionAllow}
 	}
-	return out, &Decision{Action: worst, Findings: all, Mutated: boolMutated(mutated)}
+	return out, &Decision{Action: worst, Findings: all, Masked: maskedValues, Mutated: boolMutated(mutated)}
 }
 
 func boolMutated(b bool) string {

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"9router/proxy/internal/providers"
 )
 
 func init() {
@@ -88,7 +90,16 @@ func refreshAutoclaw(ctx context.Context, p *Params) (*TokenResult, error) {
 
 	deviceID, baseURL := "", autoclawBaseURL
 	if p.ProviderSpecificData != nil {
+		// Connections store the device id under the camelCase key the login
+		// writes ("deviceId"); the snake_case key is what the executor
+		// passes explicitly. Accept both — reading only "device_id" sent an
+		// empty device_id on every background/usage refresh, which the
+		// vendor rejects with code 400001 while chat (which reads the
+		// apiKey triple) kept working.
 		deviceID = strings.TrimSpace(p.ProviderSpecificData["device_id"])
+		if deviceID == "" {
+			deviceID = strings.TrimSpace(p.ProviderSpecificData["deviceId"])
+		}
 		if custom := strings.TrimSpace(p.ProviderSpecificData["base_url"]); custom != "" {
 			baseURL = strings.TrimRight(custom, "/")
 		}
@@ -110,10 +121,16 @@ func refreshAutoclaw(ctx context.Context, p *Params) (*TokenResult, error) {
 		return nil, err
 	}
 	if code == autoclawRefreshCodeAgent {
-		result, _, err = requestAutoclawRefresh(ctx, client, baseURL, autoclawAgentRefreshPath, raw, p.AccessToken)
+		var retryCode int
+		result, retryCode, err = requestAutoclawRefresh(ctx, client, baseURL, autoclawAgentRefreshPath, raw, p.AccessToken)
 		if err != nil {
 			return nil, err
 		}
+		if result == nil {
+			return nil, fmt.Errorf("autoclaw: agent refresh failed: code=%d", retryCode)
+		}
+	} else if result == nil {
+		return nil, fmt.Errorf("autoclaw: refresh returned empty result: code=%d", code)
 	}
 	return result, nil
 }
@@ -146,6 +163,12 @@ func requestAutoclawRefresh(ctx context.Context, client *http.Client, baseURL, p
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
 		return nil, 0, fmt.Errorf("autoclaw: read refresh response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, 0, fmt.Errorf("autoclaw: %w", &providers.OAuthRefreshError{
+			Status: resp.StatusCode,
+			Body:   truncateBody(rawBody),
+		})
 	}
 
 	var envelope struct {

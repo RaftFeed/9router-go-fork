@@ -2,6 +2,7 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	json "encoding/json/v2"
 	"fmt"
@@ -48,7 +49,7 @@ func (h *MediaHandler) isMiMoSpeech(body []byte) bool {
 	if err := json.Unmarshal(body, &reqBody); err != nil || reqBody.Model == "" {
 		return false
 	}
-	info, err := h.ChatH.ResolveModel(reqBody.Model)
+	info, err := h.ChatH.ResolveModel(context.TODO(), reqBody.Model)
 	return err == nil && info != nil && info.Provider == "xiaomi-mimo"
 }
 
@@ -96,7 +97,7 @@ func (h *MediaHandler) forwardMiMoSpeech(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	modelInfo, err := h.ChatH.ResolveModel(req.Model)
+	modelInfo, err := h.ChatH.ResolveModel(r.Context(), req.Model)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -278,12 +279,12 @@ func (h *MediaHandler) tryMiMoSpeechConn(
 	}
 
 	// response_format=json returns {audio, format}; default returns raw audio bytes.
+	// Both branches share the success bookkeeping: lastUsed plus the account
+	// state a served request proves clear (upstream decolua/9router#688441c9).
 	if responseFmt == "json" {
 		if conn != nil && h.Repo != nil {
 			_ = h.Repo.UpdateConnectionLastUsed(conn.ID)
-			if !handlerutil.IsProbeContext(r.Context()) {
-				_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, modelInfo.Model)
-			}
+			h.clearMediaAccountStateOnSuccess(r, conn.ID, modelInfo.Model)
 		}
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]string{"audio": audio, "format": format})
 		return nil
@@ -294,9 +295,7 @@ func (h *MediaHandler) tryMiMoSpeechConn(
 	}
 	if conn != nil && h.Repo != nil {
 		_ = h.Repo.UpdateConnectionLastUsed(conn.ID)
-		if !handlerutil.IsProbeContext(r.Context()) {
-			_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, modelInfo.Model)
-		}
+		h.clearMediaAccountStateOnSuccess(r, conn.ID, modelInfo.Model)
 	}
 	w.Header().Set("Content-Type", "audio/"+format)
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))

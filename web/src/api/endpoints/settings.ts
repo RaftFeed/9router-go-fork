@@ -1,4 +1,4 @@
-import type { DatabaseStats, MiniMaxCheckinResult, ModelCapsOverrideResponse, ProviderOverridesResponse, PruneUsageResult, Settings } from '../types'
+import type { AutoClawCheckinResult, DatabaseStats, MiniMaxCheckinResult, ModelCapsOverrideResponse, ProviderOverridesResponse, PruneUsageResult, Settings } from '../types'
 import { request } from '../runtime'
 
 const settingsEndpoints = {
@@ -20,6 +20,15 @@ const settingsEndpoints = {
     request<{ checkins: Record<string, MiniMaxCheckinResult> }>('/api/minimax/checkins'),
   miniMaxCheckinNow: (connectionId: string) =>
     request<MiniMaxCheckinResult>(`/api/minimax/checkins/${encodeURIComponent(connectionId)}`, {
+      method: 'POST',
+    }),
+  // AutoClaw daily sign-in: the last outcome per account, and an immediate
+  // claim for one connection. Manual only — there is no background loop, so
+  // the operator's click is the only traffic this makes.
+  getAutoClawCheckins: () =>
+    request<{ checkins: Record<string, AutoClawCheckinResult> }>('/api/autoclaw/checkins'),
+  autoClawCheckinNow: (connectionId: string) =>
+    request<AutoClawCheckinResult>(`/api/autoclaw/checkins/${encodeURIComponent(connectionId)}`, {
       method: 'POST',
     }),
   /**
@@ -126,6 +135,42 @@ const settingsEndpoints = {
       `/api/providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(model)}/caps`,
       { method: 'PUT', body: JSON.stringify({ capsOverride }) },
     ),
+  /**
+   * Operator system-status summary (names + numbers only — never a key
+   * value). The server snapshots this every few seconds; reads inside the
+   * window are served from that snapshot.
+   */
+  getMonitoring: () => request<MonitoringSummary>('/api/monitoring'),
+}
+
+/**
+ * One GET /api/monitoring payload: host stats, entity counts, 7-day leaders
+ * and breaker/DB health. Sub-blocks the server could not read arrive as null
+ * rather than being invented.
+ */
+export interface MonitoringSummary {
+  system: {
+    cpuModel: string
+    cpuCores: number
+    load: [number, number, number]
+    memTotalBytes: number
+    memFreeBytes: number
+    disk: { totalBytes: number; usedBytes: number; availBytes: number } | null
+    uptimeSec: number
+    appUptimeSec: number
+    os: string
+    hostname: string
+  } | null
+  providers: { total: number; active: number }
+  proxies: { pools: number; activePools: number; totalProxies: number }
+  combos: { total: number }
+  keys: { total: number }
+  fastest: { id: string; name: string; meanMs: number; samples: number } | null
+  mostUsed: { id: string; name: string; requests: number; tokens: number; sharePct: number | null } | null
+  mostUsedKey: { name: string; requests: number; tokens: number; sharePct: number | null } | null
+  mostKeys: { id: string; name: string; total: number; active: number; sharePct: number | null } | null
+  providerNames: Record<string, string>
+  health: { db: 'ok' | 'error'; breakersOpen: number }
 }
 
 export default settingsEndpoints

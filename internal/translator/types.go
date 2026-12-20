@@ -4,7 +4,10 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
+	"strings"
 	"time"
+
+	"9router/proxy/internal/pricing"
 )
 
 // StreamState holds translation state for a single SSE stream.
@@ -20,7 +23,7 @@ type StreamState struct {
 	ThinkingBlockStarted bool
 	ThinkingBlockIndex   int
 	ToolCalls            map[int]ToolCallState
-	ToolArgBuffers       map[int]string
+	ToolArgBuffers       map[int]*strings.Builder
 	// DSMLBuffer accumulates response content that may contain DeepSeek DSML
 	// tool invocation blocks across stream chunks.
 	DSMLBuffer string
@@ -41,11 +44,23 @@ type StreamState struct {
 	// chunk, so the terminal is deferred until the usage is known (or the
 	// stream ends) — see TranslateOpenAIToClaudeStreamSession.
 	TerminalSent bool
+	// ToolsFlushed records that the tool_use blocks were already emitted (with
+	// their input_json_delta and content_block_stop) by the finish chunk.
+	// EnsureStreamClosed must not emit them a second time: a content_block_delta
+	// after content_block_stop is an event Claude Code rejects as a malformed
+	// stream.
+	ToolsFlushed bool
 	// PromptEstimate is the request-body token estimate popped from
 	// SeedStreamPromptEstimate when message_start went out. It is consulted
 	// by the terminal usage block only when the upstream never reported
 	// prompt tokens; it never enters Usage or the analytics path.
 	PromptEstimate int
+	// PricingProvider/PricingModel are the pair the ledger prices this
+	// stream with, seeded by SeedStreamPricing from the forwarder. The
+	// terminal usage block reads them to stamp the same cost the
+	// usageHistory row records.
+	PricingProvider string
+	PricingModel    string
 }
 
 // ToolCallState holds partial tool call info during streaming.
@@ -68,7 +83,67 @@ type OpenAIUsage struct {
 	CacheCreation1hInputTokens int                      `json:"cache_creation_1h_input_tokens,omitempty"`
 	PromptTokensDetails        *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails    *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
-	PromptCacheIncluded        bool                     `json:"-"`
+	// CacheWriteTokens is the `cache_write_tokens` spelling several gateways use
+	// for the same count `cache_creation_input_tokens` carries. It is kept apart
+	// from the flat field so the precedence between the two stays explicit.
+	CacheWriteTokens    int                 `json:"cache_write_tokens,omitempty"`
+	InputTokensDetails  *InputTokensDetails `json:"input_tokens_details,omitempty"`
+	PromptCacheIncluded bool                `json:"-"`
+	// Cost is the gateway's own USD estimate for the request, stamped by
+	// StampCost from the same internal/pricing calculation the usageHistory
+	// row records (issue #2688). Unset — and omitted on the wire — when
+	// nothing prices the model or the turn prices to zero: an invented zero
+	// is worse than an absent field.
+	Cost float64 `json:"cost,omitempty"`
+	// CostDetails is the input/output split behind Cost. The
+	// upstream_inference_* variants this fork's pricing cannot break down are
+	// omitted rather than zero-filled.
+	CostDetails *UsageCostDetails `json:"cost_details,omitempty"`
+}
+
+// UsageCostDetails is the wire's cost breakdown, named after OpenRouter's
+// usage-accounting shape. Only the split this fork's pricing genuinely
+// computes appears: the input side and the output side of CalculateCost.
+type UsageCostDetails struct {
+	UpstreamInferencePromptCost      float64 `json:"upstream_inference_prompt_cost,omitempty"`
+	UpstreamInferenceCompletionsCost float64 `json:"upstream_inference_completions_cost,omitempty"`
+}
+
+// PricingTokens renders the counts the pricing formula reads. prompt_tokens
+// is cache-inclusive: the cached and cache-creation subsets are handed over
+// so the formula can take them out of the input rate — the same hand-off the
+// completion path makes before pricing the ledger row.
+func (u *OpenAIUsage) PricingTokens() pricing.TokenCounts {
+	if u == nil {
+		return pricing.TokenCounts{}
+	}
+	return pricing.TokenCounts{
+		PromptTokens:          u.PromptTokens,
+		CompletionTokens:      u.CompletionTokens,
+		CachedTokens:          u.GetCachedTokens(),
+		CacheCreationTokens:   u.CacheCreationInputTokens,
+		CacheCreation1hTokens: u.CacheCreation1hInputTokens,
+		ReasoningTokens:       u.ReasoningTokens(),
+	}
+}
+
+// StampCost prices the turn from the gateway's own tables (operator overrides
+// first) and records it on the usage object, so the client-facing write-back
+// and the usageHistory row read one calculation. A model the tables do not
+// price — or one priced at zero — leaves the fields unset.
+func (u *OpenAIUsage) StampCost(provider, model string) {
+	if u == nil || provider == "" || model == "" {
+		return
+	}
+	bd, total, ok := pricing.EstimateCostBreakdown(provider, model, u.PricingTokens())
+	if !ok || total == 0 {
+		return
+	}
+	u.Cost = total
+	u.CostDetails = &UsageCostDetails{
+		UpstreamInferencePromptCost:      bd.PromptCost,
+		UpstreamInferenceCompletionsCost: bd.CompletionCost,
+	}
 }
 
 // claudeCacheCreation is Anthropic's per-window split of a cache write.
@@ -89,8 +164,40 @@ func (cc *claudeCacheCreation) apply(u *OpenAIUsage) {
 	u.CacheCreation1hInputTokens = cc.Ephemeral1h
 }
 
+// InputTokensDetails carries the Responses-shaped input token detail, including
+// the cache-write counters a provider reports nested rather than flat.
+type InputTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+	// CacheCreationTokens is the nested `cache_creation_tokens` spelling of the
+	// cache write. Zero means "not reported here", never "reported as zero".
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	// CacheCreationInputTokens is the nested `cache_creation_input_tokens`
+	// spelling gateways built on new-api use.
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// CacheWriteTokens is the nested `cache_write_tokens` alias.
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	// CacheCreationInPrompt records whether the write is already inside the
+	// prompt total. Nil means the provider stated no inclusion contract.
+	CacheCreationInPrompt *bool `json:"cache_creation_in_prompt,omitempty"`
+	// CacheCreation5mInputTokens and CacheCreation1hInputTokens carry the
+	// per-window split beside the nested total.
+	CacheCreation5mInputTokens int `json:"cache_creation_5m_input_tokens,omitempty"`
+	CacheCreation1hInputTokens int `json:"cache_creation_1h_input_tokens,omitempty"`
+}
+
 type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens"`
+	// CacheCreationTokens is the nested `cache_creation_tokens` spelling of the
+	// cache write, as chat-shaped upstreams report it.
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	// CacheCreationInputTokens is the nested `cache_creation_input_tokens`
+	// spelling gateways built on new-api use.
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// CacheWriteTokens is the nested `cache_write_tokens` alias.
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	// CacheCreationInPrompt records whether the write is already inside the
+	// prompt total. Nil means the provider stated no inclusion contract.
+	CacheCreationInPrompt *bool `json:"cache_creation_in_prompt,omitempty"`
 }
 
 func (u *OpenAIUsage) GetCachedTokens() int {
@@ -331,12 +438,20 @@ type ClaudeOutputConfig struct {
 }
 
 // ClaudeRequest is the full Claude /v1/messages request body.
+//
+// The three optional controls a Claude client may send in any JSON type are
+// held as raw values and validated on conversion: a string-encoded
+// "max_tokens": "4096" used to fail the unmarshal of the whole body, and 0 or
+// a negative budget used to reach the upstream (CLIProxyAPI 36c837c6 #8214
+// prior art — not decolua parity).
 type ClaudeRequest struct {
 	Model        string              `json:"model"`
 	Messages     []ClaudeMessage     `json:"messages"`
 	System       jsontext.Value      `json:"system,omitempty"`
 	Temperature  *float64            `json:"temperature,omitempty"`
-	MaxTokens    *int                `json:"max_tokens,omitempty"`
+	MaxTokens    jsontext.Value      `json:"max_tokens,omitempty"`
+	TopP         jsontext.Value      `json:"top_p,omitempty"`
+	StopSequence jsontext.Value      `json:"stop_sequences,omitempty"`
 	Thinking     *ClaudeThinking     `json:"thinking,omitempty"`
 	OutputConfig *ClaudeOutputConfig `json:"output_config,omitempty"`
 	Tools        []ClaudeTool        `json:"tools,omitempty"`
@@ -355,9 +470,12 @@ type OpenAIRequest struct {
 	ToolChoice          any             `json:"tool_choice,omitempty"`
 	// ParallelToolCalls carries OpenAI's single-tool-call policy. Pointer so an
 	// absent field stays absent while an explicit false still serialises.
-	ParallelToolCalls *bool  `json:"parallel_tool_calls,omitempty"`
-	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
-	Stream            bool   `json:"stream,omitempty"`
+	ParallelToolCalls *bool    `json:"parallel_tool_calls,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	// Stop is OpenAI's string-or-array stop field, so it stays untyped.
+	Stop            any    `json:"stop,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Stream          bool   `json:"stream,omitempty"`
 }
 
 // OpenAIMessage is a single message in OpenAI format.

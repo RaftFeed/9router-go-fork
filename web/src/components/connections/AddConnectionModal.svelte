@@ -21,6 +21,11 @@
     proxyPools?: ProxyPool[]
     /** Save error reported by the parent. */
     error?: string
+    /**
+     * Called after the OpenDesign device sign-in created the connection
+     * server-side, so the parent refreshes its list behind the modal.
+     */
+    onSignedIn?: () => void
     onClose: () => void
     onSubmit: (payload: CreateConnectionPayload) => Promise<void> | void
     onBulkDone?: () => void
@@ -35,6 +40,7 @@
     existingNames = [],
     proxyPools = [],
     error = '',
+    onSignedIn,
     onClose,
     onSubmit,
     onBulkDone,
@@ -76,6 +82,16 @@
   // for the Design Plan allowance; the control key is sealed into providerSpecificData.
   let isOpenDesign = $derived(providerId === 'opendesign')
   let formOpenDesignControlKey = $state('')
+  // OpenDesign device sign-in (upstream decolua/9router@d64241e6): the vendor
+  // web console only ever shows the runtime key, so the device flow is the
+  // only way to capture the control key for the Design Plan allowance read.
+  // The manual control-key field below stays as the fallback.
+  let openDesignSignIn = $state<'idle' | 'starting' | 'waiting' | 'signed-in' | 'error'>('idle')
+  let openDesignAuthUrl = $state('')
+  let openDesignUserCode = $state('')
+  let openDesignSignInError = $state('')
+  let openDesignSignedInAs = $state('')
+  let openDesignPollTimer: ReturnType<typeof setInterval> | null = null
 
   // DeepSeek's credential is a userToken, not a cookie, so it gets its own
   // label — the field holds a token and calling it a cookie would send the
@@ -126,6 +142,8 @@
     azureEndpoint: '',
     apiVersion: '2024-10-01-preview',
     deployment: '',
+    deploymentMode: 'fixed',
+    deploymentNames: '',
     organization: '',
   })
   let cloudflareAccountId = $state('')
@@ -147,6 +165,8 @@
   let saving = $state(false)
   /** The throwaway-browser sign-in is running, or its outcome. */
   let browserLogin = $state<'running' | 'done' | 'failed' | null>(null)
+  let commandcodeImport = $state<'running' | 'done' | 'failed' | null>(null)
+  let commandcodeImportNote = $state('')
   let browserLoginNote = $state('')
   /** The session read out of a browser that was already signed in. */
   let chromeImport = $state<'running' | 'done' | 'failed' | null>(null)
@@ -182,6 +202,12 @@
 
   function resetForm() {
     mode = 'single'
+    stopOpenDesignPoll()
+    openDesignSignIn = 'idle'
+    openDesignAuthUrl = ''
+    openDesignUserCode = ''
+    openDesignSignInError = ''
+    openDesignSignedInAs = ''
     formMistralUsageType = 'vibe'
     formName = isMistral ? 'Mistral Vibe' : ''
     formApiKey = ''
@@ -190,7 +216,7 @@
     formProxyPoolId = NONE_PROXY_POOL_VALUE
     formIgnoreRateLimit = false
     formOllamaHostUrl = ''
-    azureData = { azureEndpoint: '', apiVersion: '2024-10-01-preview', deployment: '', organization: '' }
+    azureData = { azureEndpoint: '', apiVersion: '2024-10-01-preview', deployment: '', deploymentMode: 'fixed', deploymentNames: '', organization: '' }
     cloudflareAccountId = ''
     region = catalogItem?.defaultRegion || catalogItem?.regions?.[0]?.id || ''
     awsData = { accessKeyId: '', sessionToken: '', profile: '', region: region }
@@ -210,6 +236,18 @@
       return { baseUrl: formOllamaHostUrl.trim() }
     }
     if (isAzure) {
+      if (azureData.deploymentMode === 'pool') {
+        // Pool mode: the deployment names become the connection's published
+        // models; each request routes to this resource with the model as the
+        // deployment (upstream 0641ab75).
+        return {
+          azureEndpoint: azureData.azureEndpoint,
+          apiVersion: azureData.apiVersion,
+          deploymentMode: 'pool',
+          enabledModels: azureData.deploymentNames.split(',').map((s: string) => s.trim()).filter(Boolean),
+          organization: azureData.organization,
+        }
+      }
       return {
         azureEndpoint: azureData.azureEndpoint,
         apiVersion: azureData.apiVersion,
@@ -286,6 +324,64 @@
   }
 
   /**
+   * OpenDesign device sign-in: one flow returns the runtime key AND the
+   * control key, and the server saves the connection itself with the control
+   * key sealed in providerSpecificData (the manual field below covers an
+   * out-of-band key). A transient poll error keeps polling; only a terminal
+   * answer (authorized / denied / expired) stops the loop.
+   */
+  async function startOpenDesignSignIn() {
+    openDesignSignIn = 'starting'
+    openDesignSignInError = ''
+    openDesignSignedInAs = ''
+    try {
+      const res = await api.deviceStart('opendesign')
+      openDesignAuthUrl = res.verification_uri_complete || res.verification_uri || ''
+      openDesignUserCode = res.user_code || ''
+      openDesignSignIn = 'waiting'
+      if (typeof window !== 'undefined' && openDesignAuthUrl) {
+        window.open(openDesignAuthUrl, '_blank')
+      }
+      await pollOpenDesignOnce(res.device_code, res.session || {})
+      const interval = res.interval && res.interval > 0 ? res.interval : 2
+      if (openDesignPollTimer) clearInterval(openDesignPollTimer)
+      openDesignPollTimer = setInterval(() => {
+        void pollOpenDesignOnce(res.device_code, res.session || {})
+      }, interval * 1000)
+    } catch (err) {
+      openDesignSignIn = 'error'
+      openDesignSignInError = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  async function pollOpenDesignOnce(deviceCode: string, session: Record<string, unknown>) {
+    if (openDesignSignIn !== 'waiting' || !deviceCode) return
+    try {
+      const res = await api.devicePoll('opendesign', deviceCode, session)
+      if (res?.status === 'authorized') {
+        stopOpenDesignPoll()
+        openDesignSignIn = 'signed-in'
+        openDesignSignedInAs = [res.name, res.email].filter(Boolean).join(' · ')
+        onSignedIn?.()
+      } else if (res?.status === 'error') {
+        stopOpenDesignPoll()
+        openDesignSignIn = 'error'
+        openDesignSignInError = res.error || 'Authorization failed'
+      }
+    } catch {
+      // A transient network failure is not the end of the sign-in: the next
+      // poll retries, exactly like the backend treats it as pending.
+    }
+  }
+
+  function stopOpenDesignPoll() {
+    if (openDesignPollTimer) {
+      clearInterval(openDesignPollTimer)
+      openDesignPollTimer = null
+    }
+  }
+
+  /**
    * Open a throwaway browser, sign in to Gemini Web there, and take the
    * session it captured.
    *
@@ -295,6 +391,32 @@
    * taken from a browser that keeps running is a session that expires, and
    * a sign-out that looks unexplained.
    */
+  /**
+   * Command Code CLI credential (upstream decolua/9router@b114fa9f): the
+   * gateway reads ~/.commandcode/auth.json on its own host and returns the
+   * apiKey, which lands in the form above for the operator to save.
+   */
+  async function handleCommandcodeAutoImport() {
+    commandcodeImport = 'running'
+    commandcodeImportNote = ''
+    try {
+      const res = await api.commandcodeAutoImport()
+      const r = res as { found?: boolean; apiKey?: string; error?: string } | null
+      if (!r || r.error || !r.found || !r.apiKey) {
+        commandcodeImport = 'failed'
+        commandcodeImportNote = r?.error || ''
+      } else {
+        formApiKey = r.apiKey
+        validation = null
+        validationNote = ''
+        commandcodeImport = 'done'
+      }
+    } catch (err) {
+      commandcodeImport = 'failed'
+      commandcodeImportNote = err instanceof Error ? err.message : String(err)
+    }
+  }
+
   async function handleBrowserLogin() {
     browserLogin = 'running'
     browserLoginNote = 'A browser window is opening — sign in to Google there. It closes by itself.'
@@ -402,10 +524,11 @@
    */
   let saveDisabled = $derived(
     saving ||
+      openDesignSignIn === 'signed-in' ||
       (!isOllamaLocal && !formName.trim()) ||
       (!credentialIsOptional && !formApiKey.trim()) ||
       (isCompatible && !formDefaultModel.trim()) ||
-      (isAzure && (!azureData.azureEndpoint || !azureData.deployment || !azureData.organization)) ||
+      (isAzure && (!azureData.azureEndpoint || !azureData.organization || (azureData.deploymentMode === 'pool' ? !azureData.deploymentNames.trim() : !azureData.deployment))) ||
       (isCloudflareAi && !cloudflareAccountId.trim()) ||
       // Static mode needs both halves of the key pair; profile mode needs a name to
       // resolve, and the API key becomes optional there.
@@ -666,6 +789,29 @@
               </div>
             {/if}
 
+            {#if providerId === 'commandcode'}
+              <div class="flex flex-col gap-1.5">
+                <div class="flex gap-2">
+                  <Button
+                    variant="secondary"
+                    onclick={handleCommandcodeAutoImport}
+                    disabled={commandcodeImport === 'running' || saving}
+                  >
+                    {commandcodeImport === 'running' ? 'Reading…' : 'Auto-import from this host'}
+                  </Button>
+                </div>
+                <p class="text-xs {commandcodeImport === 'failed' ? 'text-red-500' : 'text-text-muted'}">
+                  {#if commandcodeImport === 'failed'}
+                    {commandcodeImportNote || 'Auto-import failed. Run \'commandcode login\' in a terminal on this host first.'}
+                  {:else if commandcodeImport === 'done'}
+                    Key found in ~/.commandcode/auth.json and filled in above — save the connection.
+                  {:else}
+                    Reads the Command Code CLI credential from ~/.commandcode/auth.json on the machine running the gateway.
+                  {/if}
+                </p>
+              </div>
+            {/if}
+
             {#if usesAwsCredentialForm}
               <div class="bg-sidebar/50 p-4 rounded-lg border border-accent/20 flex flex-col gap-3">
                 <h3 class="font-semibold text-sm">AWS Bedrock Credentials</h3>
@@ -909,6 +1055,43 @@
             {/if}
             {#if isOpenDesign}
               <div>
+                <span class={labelCls}>Account sign-in</span>
+                {#if openDesignSignIn === 'signed-in'}
+                  <p class="text-xs text-success break-words">
+                    Signed in{openDesignSignedInAs ? ` as ${openDesignSignedInAs}` : ''} — the connection was
+                    created with the runtime key, and the control key is stored in provider-specific data.
+                    Close this dialog to finish.
+                  </p>
+                {:else if openDesignSignIn === 'waiting'}
+                  <p class="text-xs text-text-muted">
+                    Waiting for approval. Open
+                    <a href={openDesignAuthUrl} target="_blank" rel="noopener noreferrer" class="text-primary underline"
+                      >the activation page</a
+                    >
+                    {#if openDesignUserCode} and enter code <span class="font-mono text-text-main">{openDesignUserCode}</span>{/if}.
+                  </p>
+                {:else}
+                  <p class="text-xs text-text-muted mb-2">
+                    The vendor console only shows the runtime key. Sign in here to obtain the control key
+                    (vela_ctrl_…) for the Design Plan allowance read in one step.
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={openDesignSignIn === 'starting'}
+                    disabled={openDesignSignIn === 'starting'}
+                    onclick={() => void startOpenDesignSignIn()}
+                  >
+                    Sign in with OpenDesign
+                  </Button>
+                {/if}
+                {#if openDesignSignIn === 'error'}
+                  <p class="text-xs text-red-500 break-words mt-1">
+                    {openDesignSignInError || 'Sign-in failed.'} You can still paste the control key below.
+                  </p>
+                {/if}
+              </div>
+              <div>
                 <label for="connOpenDesignControlKey" class={labelCls}>
                   Control key <span class="text-text-muted text-xs font-normal">(vela_ctrl_…)</span>
                 </label>
@@ -1004,15 +1187,40 @@
                     />
                   </div>
                   <div>
-                    <label for="azureDeployment" class={labelCls}>Deployment Name</label>
-                    <input
-                      id="azureDeployment"
-                      type="text"
-                      bind:value={azureData.deployment}
-                      placeholder="gpt-4"
-                      class="{inputCls} font-mono"
-                    />
+                    <label for="azureDeploymentMode" class={labelCls}>Deployment Routing</label>
+                    <select
+                      id="azureDeploymentMode"
+                      bind:value={azureData.deploymentMode}
+                      class="{inputCls}"
+                    >
+                      <option value="fixed">Single deployment</option>
+                      <option value="pool">Deployment pool</option>
+                    </select>
                   </div>
+                  {#if azureData.deploymentMode === 'pool'}
+                    <div>
+                      <label for="azureDeploymentNames" class={labelCls}>Deployment Names</label>
+                      <input
+                        id="azureDeploymentNames"
+                        type="text"
+                        bind:value={azureData.deploymentNames}
+                        placeholder="assistant-a, assistant-b"
+                        class="{inputCls} font-mono"
+                      />
+                      <p class="mt-1 text-xs text-text-muted">Enter the Azure deployment names separated by commas.</p>
+                    </div>
+                  {:else}
+                    <div>
+                      <label for="azureDeployment" class={labelCls}>Deployment Name</label>
+                      <input
+                        id="azureDeployment"
+                        type="text"
+                        bind:value={azureData.deployment}
+                        placeholder="gpt-4"
+                        class="{inputCls} font-mono"
+                      />
+                    </div>
+                  {/if}
                   <div>
                     <label for="azureApiVersion" class={labelCls}>API Version</label>
                     <input

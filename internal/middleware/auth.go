@@ -33,7 +33,7 @@ func RequireApiKey(repo *db.Repo) func(http.Handler) http.Handler {
 
 			// Validate via SQLite repository and retrieve details
 			lookup := keikey.LookupHash(apiKeyString)
-			apiKeyObj, err := resolveApiKey(repo, lookup, apiKeyString)
+			apiKeyObj, err := resolveApiKey(r.Context(), repo, lookup, apiKeyString)
 			if err != nil {
 				log.Error("auth", "DB lookup error", "error", err)
 				handlerutil.WriteJSONError(w, http.StatusInternalServerError, "Internal server error")
@@ -61,12 +61,9 @@ func RequireApiKey(repo *db.Repo) func(http.Handler) http.Handler {
 			}
 
 			// F-14: Check key expiry
-			if apiKeyObj.ExpiresAt != nil && *apiKeyObj.ExpiresAt != "" {
-				expires, err := time.Parse(time.RFC3339, *apiKeyObj.ExpiresAt)
-				if err == nil && time.Now().After(expires) {
-					handlerutil.WriteJSONError(w, http.StatusUnauthorized, "API key expired.")
-					return
-				}
+			if isApiKeyExpired(apiKeyObj, time.Now()) {
+				handlerutil.WriteJSONError(w, http.StatusUnauthorized, "API key expired.")
+				return
 			}
 
 			// F-14 usage accounting. Best-effort: the row write must never turn
@@ -95,16 +92,16 @@ func RequireApiKey(repo *db.Repo) func(http.Handler) http.Handler {
 // upgrade. There is no self-heal in either direction: rewriting a row would
 // destroy the one property the dashboard now depends on, which is that the
 // secret can be read back.
-func resolveApiKey(repo *db.Repo, lookup, plaintext string) (*models.APIKey, error) {
+func resolveApiKey(ctx context.Context, repo *db.Repo, lookup, plaintext string) (*models.APIKey, error) {
 	if cached, ok := keikey.DefaultAuthCache().Get(lookup); ok {
 		return cached.(*models.APIKey), nil
 	}
-	apiKey, err := repo.GetApiKeyByKey(plaintext)
+	apiKey, err := repo.GetApiKeyByKeyContext(ctx, plaintext)
 	if err != nil || apiKey == nil {
 		if err != nil {
 			return nil, err
 		}
-		return repo.FindApiKeyByLookup(lookup)
+		return repo.FindApiKeyByLookupContext(ctx, lookup)
 	}
 	return apiKey, nil
 }
@@ -117,6 +114,14 @@ func verifyApiKey(plaintext string, apiKey *models.APIKey) bool {
 		return true
 	}
 	return keikey.Verify(plaintext, *apiKey.KeyHash)
+}
+
+func isApiKeyExpired(apiKey *models.APIKey, now time.Time) bool {
+	if apiKey == nil || apiKey.ExpiresAt == nil || *apiKey.ExpiresAt == "" {
+		return false
+	}
+	expires, err := time.Parse(time.RFC3339, *apiKey.ExpiresAt)
+	return err == nil && now.After(expires)
 }
 
 // GetAuthenticatedApiKey retrieves the authenticated APIKey object from the request context.

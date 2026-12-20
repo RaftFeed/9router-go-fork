@@ -1,0 +1,13 @@
+# 9Router Go deployment fork
+
+## Locked decisions
+- Keep upstream gateway behavior. The fork supplies the VPS deployment workflow.
+- Test models through the gateway independently of client defaults. John remains on Hydrogen for chat and video.
+
+## Deployment
+- A push to main runs .github/workflows/deploy-vps.yml. Build the web app with Bun, then run go vet ./... and go test ./... with the pinned toolchain before deployment.
+- Coolify builds local/9router-go:latest from the VPS checkout. Keep GO_VERSION in both the saved and rendered Compose build arguments aligned with scripts/go-version.sh.
+- Preserve the running image as local/9router-go:rollback and back up the persistent SQLite database before upgrades. Check /api/health, /api/version, the running image ID and direct model responses after rollout.
+
+## Recent checkpoints
+- 2026-12-20. Integrated upstream v1.9.20-exp.9. Go 1.27.5. Compose configuration validation, SQLite backup quick_check, workflow YAML parsing, Bash syntax and simulated deploy success and rollback passed. Live rollout and Go tests run after push.

@@ -45,6 +45,7 @@ func (h *ChatHandler) fetchOpenCodeLiveCatalog(ctx context.Context, conn *models
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			_ = resp.Body.Close()
+			noteAuthFailure(conn.ID, resp.StatusCode)
 		}
 		return nil
 	}
@@ -110,6 +111,7 @@ func parseOpenCodeLiveModels(body []byte) []LiveModel {
 			MaxOutput:           maxOut,
 			Capabilities:        caps,
 			LimitsAuthoritative: ctxLen > 0 || maxOut > 0,
+			Formats:             declaredModelFormats(m),
 		})
 	}
 	return out

@@ -40,6 +40,7 @@ func (h *DashboardHandler) HandleAuthLogin(w http.ResponseWriter, r *http.Reques
 	var payload struct {
 		Password    string `json:"password"`
 		NewPassword string `json:"newPassword"`
+		TotpCode    string `json:"totpCode"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		writePlainError(w, http.StatusBadRequest, "invalid JSON")
@@ -79,12 +80,27 @@ func (h *DashboardHandler) HandleAuthLogin(w http.ResponseWriter, r *http.Reques
 			})
 			return
 		}
-		token, err := auth.Sign(auth.Secret(), time.Now())
+		// TOTP second factor (Pro v0.5.109-pro.38 login parity): no session
+		// cookie is issued until the code passes. A backup code (XXXX-XXXX)
+		// works in place of an authenticator code and is consumed on use.
+		if auth.TotpEnabled(h.Repo) && !auth.TotpVerifyLogin(h.Repo, payload.TotpCode) {
+			remaining := auth.RecordLoginFail(ip)
+			h.RecordLogin(r, http.StatusUnauthorized, "")
+			noStore(w)
+			handlerutil.WriteJSON(w, http.StatusUnauthorized, map[string]any{
+				"error":               "Invalid authenticator code. " + strconv.Itoa(remaining) + " attempt(s) left before lockout.",
+				"remainingBeforeLock": remaining,
+				"totpRequired":        true,
+			})
+			return
+		}
+		ttl := auth.SessionTTL(h.Repo)
+		token, err := auth.Sign(auth.Secret(), time.Now(), ttl)
 		if err != nil {
 			writePlainError(w, http.StatusInternalServerError, "Failed to create session")
 			return
 		}
-		auth.SetCookie(w, r, token)
+		auth.SetCookie(w, r, token, ttl)
 		// Attribute the success to the session it just created, so an operator's
 		// later actions trace back to this login in the audit log.
 		h.RecordLogin(r, http.StatusOK, token)

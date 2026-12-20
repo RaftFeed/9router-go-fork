@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 
+	"9router/proxy/internal/db"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/thinking"
 )
@@ -42,10 +43,78 @@ func withRequestResolution(ctx context.Context) context.Context {
 }
 
 // withRequestMemos installs every per-request memo the entry points share: the
-// settings row, the model resolution, and the jailbreak doc. Each helper is
-// idempotent, so a nested re-install keeps what earlier helpers already filled.
+// settings row, the model resolution, the jailbreak doc, and the connection
+// list. Each helper is idempotent, so a nested re-install keeps what earlier
+// helpers already filled.
 func withRequestMemos(ctx context.Context) context.Context {
-	return withRequestJailbreak(withRequestResolution(withRequestSettingsHolder(ctx)))
+	return withRequestJailbreak(withRequestAllowedModels(withRequestResolution(withRequestConnections(withRequestSettingsHolder(ctx)))))
+}
+
+// requestAllowedModelsKey types the context key that carries this request's
+// allowlist memo.
+type requestAllowedModelsKey struct{}
+
+// requestAllowedModelsHolder memoizes effectiveAllowedModels for one request.
+// The access gate reads a key's allowlist and its plan's patterns — two
+// queries — and a request that falls back across models asks for the same key
+// once per attempt, so the same two queries ran again and again for a key
+// whose policy cannot change inside a request. The holder makes the later asks
+// a map hit.
+//
+// The error is memoized alongside the patterns: a policy read that failed
+// fail-closed must keep failing for the rest of the request rather than
+// appearing to succeed on a retry, which is what the resolution memo does with
+// its own errors too.
+type requestAllowedModelsHolder struct {
+	mu    sync.Mutex
+	byKey map[string]allowedModelsEntry
+}
+
+type allowedModelsEntry struct {
+	patterns []string
+	err      error
+}
+
+// withRequestAllowedModels installs the request's allowlist memo. Like the
+// resolution memo it is idempotent, and a context without the holder reads per
+// call, as before.
+func withRequestAllowedModels(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(requestAllowedModelsKey{}).(*requestAllowedModelsHolder); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, requestAllowedModelsKey{}, &requestAllowedModelsHolder{byKey: map[string]allowedModelsEntry{}})
+}
+
+// allowedModelsForRequest reads the key's effective patterns at most once per
+// request. Callers get the memoized slice, not a copy: every caller only reads
+// it, and modelAllowed does not mutate what it is handed.
+func (h *ChatHandler) allowedModelsForRequest(ctx context.Context, key *models.APIKey) ([]string, error) {
+	if key == nil || key.ID == "" {
+		return nil, nil
+	}
+	holder, ok := ctx.Value(requestAllowedModelsKey{}).(*requestAllowedModelsHolder)
+	if !ok || holder == nil {
+		return h.effectiveAllowedModels(key)
+	}
+	holder.mu.Lock()
+	cached, hit := holder.byKey[key.ID]
+	holder.mu.Unlock()
+	if hit {
+		return cached.patterns, cached.err
+	}
+	patterns, err := h.effectiveAllowedModels(key)
+	holder.mu.Lock()
+	holder.byKey[key.ID] = allowedModelsEntry{patterns: patterns, err: err}
+	holder.mu.Unlock()
+	return patterns, err
+}
+
+// withRequestConnections installs the request's connection-list memo.
+func withRequestConnections(ctx context.Context) context.Context {
+	return db.WithRequestConnections(ctx)
 }
 
 // resolveModelForRequest resolves modelStr with the request's routing prefs at
@@ -59,7 +128,7 @@ func withRequestMemos(ctx context.Context) context.Context {
 func (h *ChatHandler) resolveModelForRequest(ctx context.Context, prefs providerPreferences, modelStr string) (*ModelInfo, error) {
 	holder, ok := ctx.Value(requestResolutionKey{}).(*requestResolutionHolder)
 	if !ok || holder == nil {
-		return h.resolveModelWithPrefs(modelStr, prefs)
+		return h.resolveModelWithPrefs(ctx, modelStr, prefs)
 	}
 	key := string(prefs.canonical()) + "\x00" + modelStr
 	holder.mu.Lock()
@@ -68,7 +137,7 @@ func (h *ChatHandler) resolveModelForRequest(ctx context.Context, prefs provider
 	if hit {
 		return cloneModelInfo(cached.info), cached.err
 	}
-	info, err := h.resolveModelWithPrefs(modelStr, prefs)
+	info, err := h.resolveModelWithPrefs(ctx, modelStr, prefs)
 	holder.mu.Lock()
 	holder.byModel[key] = resolvedModel{info: info, err: err}
 	holder.mu.Unlock()
@@ -119,7 +188,7 @@ func (h *ChatHandler) accessCandidatesCtx(ctx context.Context, modelID string) [
 
 // checkModelAccessCtx is checkModelAccess with the request's resolution memo.
 func (h *ChatHandler) checkModelAccessCtx(ctx context.Context, key *models.APIKey, modelID string) error {
-	patterns, err := h.effectiveAllowedModels(key)
+	patterns, err := h.allowedModelsForRequest(ctx, key)
 	if err != nil {
 		return err
 	}

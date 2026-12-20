@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"9router/proxy/internal/log"
@@ -74,6 +76,9 @@ type PersistentLRUStore struct {
 	ttl         time.Duration
 	stopJanitor chan struct{}
 	closeOnce   sync.Once
+	janitorOnce sync.Once
+
+	janitorStartedFlag atomic.Bool
 }
 
 // NewPersistentStore creates an LRUStore backed by SQLite disk persistence.
@@ -99,10 +104,33 @@ func NewPersistentStore(db *sql.DB, maxEntries int, ttl time.Duration) *Persiste
 	if err := store.Hydrate(context.Background()); err != nil && cacheTablePresent(context.Background(), db) {
 		log.Warn("semantic-cache", "hydrate from disk failed; starting cold", "error", err)
 	}
-	if ttl > 0 {
-		store.startJanitor(1 * time.Hour)
-	}
 	return store
+}
+
+// StartJanitor launches the periodic InvalidateOlderThan sweep (1h cadence).
+// Construction deliberately does NOT start it: ChatHandler is also built for
+// short-lived dashboard sub-handlers, and one goroutine per construction leaked
+// until the integration suite spent its whole budget parked on their tickers.
+// The long-lived boot (router_routes.go / router.go) starts exactly one.
+func (p *PersistentLRUStore) StartJanitor() {
+	p.janitorOnce.Do(func() {
+		if p.ttl > 0 {
+			p.janitorStartedFlag.Store(true)
+			p.startJanitor(1 * time.Hour)
+		}
+	})
+}
+
+// janitorStarted reports whether the sweep goroutine is running.
+func (p *PersistentLRUStore) janitorStarted() bool { return p.janitorStartedFlag.Load() }
+
+// janitorCount is 1 once the sweep runs, 0 before; the Once makes a second
+// StartJanitor a no-op.
+func (p *PersistentLRUStore) janitorCount() int {
+	if p.janitorStartedFlag.Load() {
+		return 1
+	}
+	return 0
 }
 
 func (p *PersistentLRUStore) startJanitor(interval time.Duration) {
@@ -262,31 +290,41 @@ func (p *PersistentLRUStore) InvalidateByModel(ctx context.Context, model string
 }
 
 // InvalidateByModelAndPrefix deletes matching entries in both memory and SQLite.
-// The in-memory LRU filter matches the model case-insensitively; the SQLite
-// delete matches it exactly (case-sensitive), so on a case-mismatched request
-// the in-memory entry and its disk row are removed by different predicates. The
-// prefix matches any key whose stored key starts with keyPrefix (keys are hex
-// digests, so no LIKE escaping is needed). An empty model with a non-empty
-// prefix matches all models with that key prefix; an empty prefix drops the
-// key predicate.
+// The in-memory LRU filter matches the model case-insensitively and the SQLite
+// delete now does too, so the endpoint cannot report a removal while the disk
+// row survives Hydrate and resurrects the invalidated entry on the next boot.
+// The prefix is treated as a literal string, not a SQL pattern: `%` and `_`
+// in an operator-supplied prefix must not widen the delete.
+// An empty model with a non-empty prefix matches all models with that key
+// prefix; an empty prefix drops the key predicate.
 func (p *PersistentLRUStore) InvalidateByModelAndPrefix(ctx context.Context, model, keyPrefix string) int {
 	count := p.lru.InvalidateByModelAndPrefix(ctx, model, keyPrefix)
 	if p.db != nil {
 		query := `DELETE FROM semanticCacheEntries`
 		args := []any{}
 		if model != "" && keyPrefix != "" {
-			query = `DELETE FROM semanticCacheEntries WHERE model = ? AND key LIKE ?`
-			args = []any{model, keyPrefix + "%"}
+			query = `DELETE FROM semanticCacheEntries WHERE lower(model) = lower(?) AND key LIKE ? ESCAPE '\'`
+			args = []any{model, likePrefixPattern(keyPrefix)}
 		} else if model != "" {
-			query = `DELETE FROM semanticCacheEntries WHERE model = ?`
+			query = `DELETE FROM semanticCacheEntries WHERE lower(model) = lower(?)`
 			args = []any{model}
 		} else if keyPrefix != "" {
-			query = `DELETE FROM semanticCacheEntries WHERE key LIKE ?`
-			args = []any{keyPrefix + "%"}
+			query = `DELETE FROM semanticCacheEntries WHERE key LIKE ? ESCAPE '\'`
+			args = []any{likePrefixPattern(keyPrefix)}
 		}
 		_, _ = p.db.ExecContext(ctx, query, args...)
 	}
 	return count
+}
+
+// likePrefixPattern turns an operator-supplied prefix into a LIKE pattern that
+// matches exactly that literal prefix. The escape character is escaped first,
+// then SQL's wildcards, so `ab_` deletes `ab_1` and never `abc1`.
+func likePrefixPattern(prefix string) string {
+	escaped := strings.ReplaceAll(prefix, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `%`, `\%`)
+	escaped = strings.ReplaceAll(escaped, `_`, `\_`)
+	return escaped + `%`
 }
 
 // InvalidateOlderThan deletes expired entries in both memory and SQLite.

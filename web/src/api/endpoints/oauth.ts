@@ -74,11 +74,11 @@ const oauthEndpoints = {
     if (opts?.redirectUri) q.set('redirect_uri', opts.redirectUri)
     if (opts?.baseUrl) q.set('baseUrl', opts.baseUrl)
     if (opts?.clientId) q.set('clientId', opts.clientId)
-    return request<{ url: string; authUrl: string; state: string; codeVerifier: string; codeChallenge: string; redirectUri: string }>(
+    return request<{ url: string; authUrl: string; state: string; codeVerifier: string; codeChallenge: string; redirectUri: string; nonce?: string }>(
       `/api/oauth/pkce/authorize?${q.toString()}`
     )
   },
-  pkceExchange: (payload: { provider: string; code: string; codeVerifier: string; redirectUri?: string; state?: string; baseUrl?: string; clientId?: string; clientSecret?: string; name?: string }) =>
+  pkceExchange: (payload: { provider: string; code: string; codeVerifier: string; redirectUri?: string; state?: string; baseUrl?: string; clientId?: string; clientSecret?: string; nonce?: string; name?: string }) =>
     request<{ status: string; connectionId: string; error?: string }>('/api/oauth/pkce/exchange', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -108,9 +108,31 @@ const oauthEndpoints = {
       `/api/oauth/callback-result?state=${encodeURIComponent(state)}`
     ),
   codexStopProxy: () => request<{ success: boolean }>('/api/oauth/codex/stop-proxy'),
-  authcodeAuthorize: (provider: string, redirectUri?: string) => {
+  // ChatGPT (SIWC): same fixed-port loopback shape as codex, on port 1456.
+  // The nonce rides along so the server-side session can bind the returned
+  // id_token to this attempt.
+  chatgptStartProxy: (params: { appPort: string; state: string; codeVerifier: string; redirectUri: string; nonce?: string; name?: string }) => {
+    const q = new URLSearchParams({
+      app_port: params.appPort,
+      state: params.state,
+      code_verifier: params.codeVerifier,
+      redirect_uri: params.redirectUri,
+    })
+    if (params.nonce) q.set('nonce', params.nonce)
+    if (params.name) q.set('name', params.name)
+    return request<{ success: boolean; serverSide?: boolean; port?: number; reason?: string }>(
+      `/api/oauth/chatgpt/start-proxy?${q.toString()}`
+    )
+  },
+  chatgptPollStatus: (state: string) =>
+    request<{ status: string; connectionId?: string; email?: string; error?: string }>(
+      `/api/oauth/chatgpt/poll-status?state=${encodeURIComponent(state)}`
+    ),
+  chatgptStopProxy: () => request<{ success: boolean }>('/api/oauth/chatgpt/stop-proxy'),
+  authcodeAuthorize: (provider: string, redirectUri?: string, reconnectConnectionId?: string) => {
     const q = new URLSearchParams({ provider })
     if (redirectUri) q.set('redirect_uri', redirectUri)
+    if (reconnectConnectionId) q.set('reconnectConnectionId', reconnectConnectionId)
     return request<{ url: string; authUrl: string; state: string; redirectUri: string }>(
       `/api/oauth/authcode/authorize?${q.toString()}`
     )
@@ -132,7 +154,7 @@ const oauthEndpoints = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  authcodeExchange: (payload: { provider: string; code: string; redirectUri?: string; state?: string; name?: string }) =>
+  authcodeExchange: (payload: { provider: string; code: string; redirectUri?: string; state?: string; name?: string; reconnectConnectionId?: string }) =>
     request<{ status: string; connectionId: string; error?: string }>('/api/oauth/authcode/exchange', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -152,7 +174,7 @@ const oauthEndpoints = {
       { method: 'POST', body: JSON.stringify({ provider, ...opts }) }
     ),
   devicePoll: (provider: string, deviceCode: string, session?: Record<string, unknown>) =>
-    request<{ status: string; connectionId?: string; error?: string; interval?: number }>('/api/oauth/device/poll', {
+    request<{ status: string; connectionId?: string; error?: string; interval?: number; name?: string; email?: string }>('/api/oauth/device/poll', {
       method: 'POST',
       body: JSON.stringify({ provider, device_code: deviceCode, session }),
     }),
@@ -235,6 +257,11 @@ const oauthEndpoints = {
     }),
   kiroAutoImport: () =>
     request<{ found: boolean; refreshToken?: string; error?: string }>('/api/oauth/kiro/auto-import'),
+  // Command Code CLI credential (upstream decolua/9router@b114fa9f): reads
+  // ~/.commandcode/auth.json on the server host and returns the apiKey the
+  // API-key form is filled with.
+  commandcodeAutoImport: () =>
+    request<{ found: boolean; apiKey?: string; userId?: string | null; userName?: string | null; keyName?: string | null; authenticatedAt?: string | null; source?: string; error?: string }>('/api/oauth/commandcode/auto-import'),
   kiroApiKey: (apiKey: string, region?: string) =>
     request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/api-key', {
       method: 'POST',
@@ -277,6 +304,22 @@ const oauthEndpoints = {
     request<{ status: string; connectionId: string; error?: string }>('/api/oauth/xiaomi-mimo/exchange', {
       method: 'POST',
       body: JSON.stringify({ code, codeVerifier }),
+    }),
+  // Command Code Go: the studio sign-in hands the CLI an API key; the
+  // dashboard opens the studio URL and the pasted redirect link is exchanged
+  // for a stored connection.
+  commandCodeGoAuthorize: (redirectUri?: string, state?: string) => {
+    const q = new URLSearchParams()
+    if (redirectUri) q.set('redirect_uri', redirectUri)
+    if (state) q.set('state', state)
+    return request<{ url: string; authUrl: string; state: string; redirectUri: string }>(
+      `/api/oauth/commandcode-go/authorize${q.size ? `?${q.toString()}` : ''}`
+    )
+  },
+  commandCodeGoExchange: (payload: { code: string; state?: string; name?: string }) =>
+    request<{ status: string; connectionId: string; error?: string }>('/api/oauth/commandcode-go/exchange', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   getSystemVersion: () => request<SystemVersionInfo>('/api/version'),
   /**

@@ -16,8 +16,10 @@ import (
 // steer is the request-level provider-routing steer: two requests that differ
 // only in it may be served by different providers, so one key would answer a
 // client from the provider it excluded. An empty steer adds nothing, keeping
-// every pre-steer key byte-identical.
-func BuildCacheKey(sessionID string, req *translator.OpenAIRequest, steer []byte) string {
+// every pre-steer key byte-identical. namespace segments the key per caller
+// (the X-9Router-Cache-Namespace control, #2687); an empty namespace adds
+// nothing either, so session scoping is never replaced — only layered on top.
+func BuildCacheKey(sessionID string, req *translator.OpenAIRequest, steer []byte, namespace string) string {
 	if req == nil {
 		return ""
 	}
@@ -31,6 +33,13 @@ func BuildCacheKey(sessionID string, req *translator.OpenAIRequest, steer []byte
 		h.Write([]byte("\n"))
 	}
 
+	// Per-caller namespace: segments the key on top of session scoping.
+	if namespace != "" {
+		h.Write([]byte("namespace:"))
+		h.Write([]byte(namespace))
+		h.Write([]byte("\n"))
+	}
+
 	// Model
 	h.Write([]byte("model:"))
 	h.Write([]byte(req.Model))
@@ -40,6 +49,27 @@ func BuildCacheKey(sessionID string, req *translator.OpenAIRequest, steer []byte
 	for _, m := range req.Messages {
 		h.Write([]byte(m.Role))
 		h.Write([]byte(":"))
+		// Message-level metadata is part of the conversation: an assistant
+		// turn with different reasoning, tool calls, or tool-result id is a
+		// different request, and must not be answered with the cached body of
+		// its twin.
+		if m.ReasoningContent != "" {
+			h.Write([]byte("reasoning:"))
+			h.Write([]byte(m.ReasoningContent))
+			h.Write([]byte("\n"))
+		}
+		if m.ToolCallID != "" {
+			h.Write([]byte("tool_call_id:"))
+			h.Write([]byte(m.ToolCallID))
+			h.Write([]byte("\n"))
+		}
+		if len(m.ToolCalls) > 0 {
+			if tcb, err := fastjson.Marshal(m.ToolCalls); err == nil {
+				h.Write([]byte("tool_calls:"))
+				h.Write(tcb)
+				h.Write([]byte("\n"))
+			}
+		}
 		switch v := m.Content.(type) {
 		case string:
 			h.Write([]byte(v))
@@ -83,6 +113,19 @@ func BuildCacheKey(sessionID string, req *translator.OpenAIRequest, steer []byte
 	// Temperature
 	if req.Temperature != nil {
 		h.Write([]byte(fmt.Sprintf("temp:%.4f\n", *req.Temperature)))
+	}
+	if req.TopP != nil {
+		_, _ = fmt.Fprintf(h, "top_p:%.4f\n", *req.TopP)
+	}
+	// Stop is the string-or-list OpenAI stop field. Fold its canonical JSON
+	// so `stop:"END"` and `stop:["END","STOP"]` are different keys, the same
+	// way tools and tool_choice already are.
+	if req.Stop != nil {
+		if sb, err := fastjson.Marshal(req.Stop); err == nil {
+			h.Write([]byte("stop:"))
+			h.Write(sb)
+			h.Write([]byte("\n"))
+		}
 	}
 
 	// Parameters that shape the completion. Any of these can change the answer

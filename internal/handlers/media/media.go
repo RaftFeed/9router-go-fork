@@ -14,6 +14,7 @@ import (
 	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/handlers/shared"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy"
@@ -206,8 +207,17 @@ func (h *MediaHandler) tryJSONMediaLaneConn(
 	}
 
 	apiKey := chat.ExtractAPIKey(connData)
-	if apiKey == "" {
+	if apiKey == "" && !providers.IsLocalByDesign(modelInfo.Provider) {
 		return &jsonMediaAttemptErr{status: http.StatusUnauthorized, jsonMsg: "no API key found", retryable: true}
+	}
+
+	ctx := r.Context()
+	// A local-by-design provider dials the operator's own loopback daemon.
+	// The chat lane marks that context loopback-safe before dispatch; this
+	// lane must do the same or the SSRF dial guard refuses every request
+	// under ALLOW_PRIVATE_NETWORKING=false.
+	if providers.IsLocalByDesign(modelInfo.Provider) {
+		ctx = proxy.WithAllowLoopback(ctx)
 	}
 
 	targetURL := buildURL(providerCfg.BaseURL)
@@ -226,13 +236,19 @@ func (h *MediaHandler) tryJSONMediaLaneConn(
 		targetURL = strings.Replace(targetURL, "{accountId}", accountID, 1)
 	}
 	targetURL = strings.ReplaceAll(targetURL, "{model}", modelInfo.Model)
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(finalBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(finalBody))
 	if err != nil {
 		return &jsonMediaAttemptErr{status: http.StatusInternalServerError, jsonMsg: fmt.Sprintf("create request: %v", err), retryable: false}
 	}
 
 	req.Header.Set(constants.HeaderContentType, constants.ContentTypeJSON)
-	handlerutil.SetAuthHeader(req, apiKey, providerCfg.AuthHeader, providerCfg.AuthScheme)
+	// A local-by-design provider may hold no key by design: the daemon on
+	// loopback is unauthenticated, and upstream sends no Authorization header
+	// for it (decolua/9router@10cd6c08). An empty key must not become a
+	// dangling "Bearer " header on that lane.
+	if apiKey != "" {
+		handlerutil.SetAuthHeader(req, apiKey, providerCfg.AuthHeader, providerCfg.AuthScheme)
+	}
 	for k, v := range providerCfg.StaticHeaders {
 		if req.Header.Get(k) == "" {
 			req.Header.Set(k, v)
@@ -316,4 +332,29 @@ func (h *MediaHandler) tryJSONMediaLaneConn(
 	}
 	h.ChatH.LogUsage(r.Context(), logInfo, nil, latencyMs, rawBody, nil)
 	return nil
+}
+
+// clearMediaAccountStateOnSuccess mirrors the chat lane's success bookkeeping
+// for a credentialed media/TTS turn (upstream decolua/9router#688441c9): a
+// served request proves the account usable again, so the per-model lock, the
+// account-scoped cooldown (rateLimitedUntil, lastError, status=error) and the
+// ban-failure streak must not outlive it. Previously only
+// UpdateConnectionLastUsed ran, so a TTS-only connection kept showing
+// unavailable with a stale lastError until an operator cleared it by hand.
+// Probe traffic is excluded: one click of Test must not erase the backoff the
+// operator is relying on.
+func (h *MediaHandler) clearMediaAccountStateOnSuccess(r *http.Request, connID, model string) {
+	if h.Repo == nil || connID == "" || handlerutil.IsProbeContext(r.Context()) {
+		return
+	}
+	ctx := r.Context()
+	if err := h.Repo.UnlockConnectionModel(ctx, connID, model); err != nil {
+		log.Warn("media", "unlock failed", "conn", connID, "model", model, "error", err)
+	}
+	if err := h.Repo.ClearConnectionRateLimit(ctx, connID); err != nil {
+		log.Warn("media", "rate limit clear failed", "conn", connID, "error", err)
+	}
+	if err := h.Repo.ClearConnectionAccountBanLock(connID); err != nil {
+		log.Warn("media", "account ban clear failed", "conn", connID, "error", err)
+	}
 }

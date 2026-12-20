@@ -41,10 +41,7 @@ jobs:
           bun run build
 
       - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.4"
-          cache: true
+        uses: ./.github/actions/setup-go-pinned
 
       - name: Vet
         run: go vet ./...
@@ -102,8 +99,13 @@ jobs:
           # Keep the image that is currently running so a failed build can put
           # it back without rebuilding. A first-ever deploy has no image yet,
           # and that is not an error.
-          docker image inspect "$IMAGE" >/dev/null 2>&1 \
-            && docker tag "$IMAGE" "$ROLLBACK_IMAGE" || true
+          RUNNING_ID=$(docker inspect -f '{{.Image}}' 9router-hslpmuhtbuv7sodmbfofhgtz 2>/dev/null || true)
+          if [ -n "$RUNNING_ID" ]; then
+            docker tag "$RUNNING_ID" "$ROLLBACK_IMAGE"
+            docker tag "$RUNNING_ID" "$IMAGE"
+          elif docker image inspect "$IMAGE" >/dev/null 2>&1; then
+            docker tag "$IMAGE" "$ROLLBACK_IMAGE"
+          fi
 
           ROLLED_BACK=0
           rollback() {
@@ -116,7 +118,7 @@ jobs:
             if docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
               docker tag "$ROLLBACK_IMAGE" "$IMAGE"
             fi
-            sudo docker compose -f "$COMPOSE_FILE" up -d --no-build 9router || true
+            sudo docker compose -f "$COMPOSE_FILE" up -d --no-build --pull never 9router || true
             echo "---- last 40 log lines ----"
             docker logs --tail 40 9router-hslpmuhtbuv7sodmbfofhgtz || true
             exit 1

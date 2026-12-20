@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"9router/proxy/internal/log"
@@ -45,19 +47,64 @@ var (
 
 var opencodePseudoHeaderOrder = []string{":method", ":path", ":authority", ":scheme"}
 
+// opencodeHeaderOrder is Bun fetch's wire order for user headers: the Fetch
+// Headers serialization sorts entries by lower-cased name. Measured against
+// Bun 1.4.5 fetch and the shipped CLI (Bun 1.4.4) over a local capture:
+// accept, authorization, [b3,] content-*, traceparent, user-agent, x-*.
+// The previous gateway order (content-type first, project late, accept near
+// the end) was the opencode2api order for a hand-built header set, not the
+// fetch serialization the CLI actually emits.
 var opencodeHeaderOrder = []string{
-	"content-type",
+	"accept",
 	"authorization",
+	"b3",
+	"content-encoding",
+	"content-type",
+	"traceparent",
 	"user-agent",
 	"x-opencode-client",
+	"x-opencode-project",
 	"x-opencode-session",
 	"x-opencode-session-id",
 	"x-session-affinity",
 	"x-session-id",
-	"x-opencode-project",
-	"accept",
-	"traceparent",
-	"b3",
+	// Runtime headers Bun's fetch appends after the user headers, in this
+	// order. They participate in the same order list so fhttp writes them
+	// in Bun's positions instead of its own (Content-Length first).
+	"connection",
+	"host",
+	"accept-encoding",
+	"content-length",
+}
+
+// bunWireHeaderName renders a header name the way Bun's fetch serializer
+// writes it on HTTP/1.1: the handful of headers Bun knows are Title-Case,
+// everything else (x-opencode-*, traceparent, b3) stays lower-case. fhttp's
+// Header.Set canonicalizes every name to Title-Case, which puts
+// X-Opencode-Session on the wire where the CLI sends x-opencode-session —
+// a fingerprint-visible difference, so stealth assigns map entries directly
+// under the name Bun would write.
+func bunWireHeaderName(name string) string {
+	switch strings.ToLower(name) {
+	case "accept":
+		return "Accept"
+	case "accept-encoding":
+		return "Accept-Encoding"
+	case "authorization":
+		return "Authorization"
+	case "connection":
+		return "Connection"
+	case "content-encoding":
+		return "Content-Encoding"
+	case "content-type":
+		return "Content-Type"
+	case "host":
+		return "Host"
+	case "user-agent":
+		return "User-Agent"
+	default:
+		return strings.ToLower(name)
+	}
 }
 
 // bunBoringSSLSpec returns a ClientHelloSpec matching Bun's BoringSSL handshake
@@ -138,7 +185,13 @@ func bunBoringSSLSpecFor(referenceFingerprint bool) tls.ClientHelloSpec {
 			{Group: tls.X25519},
 		}
 		alpn = []string{"http/1.1"}
-		signatureAlgorithms = append(signatureAlgorithms, tls.PKCS1WithSHA1)
+		// Bun's list ends ...,0601,0807,0603,0201 (PKCS1-SHA512, Ed25519,
+		// ECDSA-P521-SHA512, PKCS1-SHA1) — measured on Bun 1.4.5 fetch
+		// (the shipped CLI embeds 1.4.4 with the same list). The earlier
+		// reference spec appended only PKCS1WithSHA1, leaving the
+		// signature_algorithms extension two schemes short of the CLI's.
+		signatureAlgorithms = append(signatureAlgorithms,
+			tls.Ed25519, tls.ECDSAWithP521AndSHA512, tls.PKCS1WithSHA1)
 	}
 
 	extensions := []tls.TLSExtension{
@@ -229,11 +282,35 @@ func newOpencodeClientProfile() profiles.ClientProfile {
 	)
 }
 
+// opencodeStealthDialer dials IPv4 only. The gate accounts free quota per
+// egress IP, and the two stacks on the same machine egress differently:
+// measured 2026-12-10, Bun fetch (the CLI's transport) leaves from the
+// IPv4 source while Go's RFC 6724 sorting prefers the IPv6 source — so a
+// Go-dialed request and the CLI's own request draw from different quota
+// buckets, and the Go one answers 429 FreeUsageLimitError for a
+// session+prompt pair that passes over IPv4 (verified live: the identical
+// body, headers and session returned 200 over IPv4 and 429 over IPv6).
+// Rejecting tcp6 at connect time makes the dialer fall through to the A
+// records, matching the family Bun's happy-eyeballs ends up on for
+// dual-stack names like opencode.ai.
+func opencodeStealthDialer() net.Dialer {
+	return net.Dialer{
+		Timeout:   8 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(network, _ string, _ syscall.RawConn) error {
+			if strings.HasPrefix(network, "tcp6") {
+				return &net.OpError{Op: "dial", Err: syscall.EAFNOSUPPORT}
+			}
+			return nil
+		},
+	}
+}
+
 // newOpencodeStealthClient constructs an HttpClient with proxy support and no redirects.
 func newOpencodeStealthClient(reference *http.Client) (*opencodeStealthClient, error) {
 	options := []tls_client.HttpClientOption{
 		tls_client.WithTimeoutSeconds(120),
-		tls_client.WithDialer(net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
+		tls_client.WithDialer(opencodeStealthDialer()),
 		tls_client.WithClientProfile(newOpencodeClientProfile()),
 		tls_client.WithNotFollowRedirects(),
 	}
@@ -316,17 +393,33 @@ func generateOpenCodeTraceHeaders() (traceparent, b3 string) {
 // forward issues a POST request through the stealth client and converts the
 // response to *http.Response so callers can consume it with standard interfaces.
 func (s *opencodeStealthClient) forward(ctx context.Context, targetURL string, headers map[string]string, body []byte) (*http.Response, error) {
+	wireHeaders := headers
+	if len(body) > 0 && opencodeStealthGzipForURL(targetURL) && !hasHeaderFold(headers, "content-encoding") {
+		compressed, err := gzipOpenCodeBody(body)
+		if err != nil {
+			return nil, err
+		}
+		body = compressed
+		wireHeaders = make(map[string]string, len(headers)+1)
+		for k, v := range headers {
+			wireHeaders[k] = v
+		}
+		wireHeaders["Content-Encoding"] = "gzip"
+	}
 	fReq, err := fhttp.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
-	for k, v := range headers {
-		fReq.Header.Set(k, v)
+	for k, v := range wireHeaders {
+		fReq.Header[bunWireHeaderName(k)] = []string{v}
 	}
-	if fReq.Header.Get("traceparent") == "" {
+	if _, ok := fReq.Header["traceparent"]; !ok {
 		tp, b3 := generateOpenCodeTraceHeaders()
-		fReq.Header.Set("traceparent", tp)
-		fReq.Header.Set("b3", b3)
+		fReq.Header["traceparent"] = []string{tp}
+		fReq.Header["b3"] = []string{b3}
+	}
+	if opencodeReferenceFingerprint() {
+		pinBunRuntimeHeaders(fReq)
 	}
 	fReq.Header[fhttp.HeaderOrderKey] = opencodeHeaderOrder
 
@@ -345,6 +438,71 @@ func (s *opencodeStealthClient) forward(ctx context.Context, targetURL string, h
 		httpResp.Header[ck] = append(httpResp.Header[ck], v...)
 	}
 	return httpResp, nil
+}
+
+// opencodeStealthGzipForURL reports whether the CLI's fetch layer would gzip
+// this request body. The shipped CLI compresses only for the opencode and
+// opencode-go providers against an opencode.ai host (its request options set
+// encoding "gzip" keyed off exactly that provider set and host). This client
+// serves only those lanes, so the host test is the remaining condition.
+func opencodeStealthGzipForURL(targetURL string) bool {
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
+}
+
+func hasHeaderFold(headers map[string]string, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func gzipOpenCodeBody(body []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		return nil, fmt.Errorf("gzip opencode body: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return nil, fmt.Errorf("close opencode gzip body: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// pinBunRuntimeHeaders pre-seeds the HTTP/1.1 runtime headers Bun's fetch
+// appends itself (Connection, Host, Accept-Encoding) so fhttp writes them
+// from the header map in opencodeHeaderOrder's tail positions — Connection,
+// Host, Accept-Encoding, Content-Length — instead of its own defaults
+// (no Connection header, Accept-Encoding without zstd, Content-Length
+// ahead of Host). Content-Length needs no seeding: the transfer writer
+// adds it to the same map, and the order list now places it last. Host is
+// seeded explicitly because the writer only injects it into the map when
+// absent, which would lose the ordered position again.
+func pinBunRuntimeHeaders(fReq *fhttp.Request) {
+	has := func(lower string) bool {
+		for k := range fReq.Header {
+			if strings.EqualFold(k, lower) {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("connection") {
+		fReq.Header["Connection"] = []string{"keep-alive"}
+	}
+	if !has("accept-encoding") {
+		fReq.Header["Accept-Encoding"] = []string{"gzip, deflate, br, zstd"}
+	}
+	if fReq.URL != nil && fReq.URL.Host != "" && !has("host") {
+		fReq.Host = fReq.URL.Host
+		fReq.Header["Host"] = []string{fReq.URL.Host}
+	}
 }
 
 // forwardOpencodeRequest forwards an OpenCode request using the stealth TLS client

@@ -4,7 +4,9 @@ import (
 	"9router/proxy/internal/auth"
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/keikey"
 	"net/http"
+	"time"
 )
 
 // RequireDashboardAuth gates the dashboard REST API behind the login session
@@ -57,8 +59,21 @@ func IsAlwaysProtectedPath(path string) bool {
 		// disabled still must not expose it to anyone who can reach the port.
 		"/api/system/restart",
 		"/admin/health/reset",
+		"/api/oauth/commandcode/auto-import",
 		"/api/oauth/cursor/auto-import",
-		"/api/oauth/kiro/auto-import":
+		"/api/oauth/kiro/auto-import",
+		// Blocklist management is an operator control: a client API key handed
+		// to a tenant must never ban or unban IPs, and an install with login
+		// disabled must not expose it to anyone who can reach the port.
+		"/api/blocked-ips",
+		// Lockout management is the same class of operator control: lifting a
+		// login lockout re-opens the login route for that IP, so a client API
+		// key must never do it. TOTP second factor (#2663) is the same class:
+		// enabling it locks password login behind an authenticator code and
+		// the setup response carries the pending secret, so a client API key
+		// must never reach it — an install with login disabled included.
+		"/api/security/lockouts",
+		"/api/auth/totp":
 		return true
 	default:
 		return false
@@ -197,7 +212,13 @@ func RequireDashboardAuth(repo *db.Repo) func(http.Handler) http.Handler {
 				return
 			}
 			if key := ExtractApiKey(r); key != "" {
-				if obj, err := repo.GetApiKeyByKey(key); err == nil && obj != nil && obj.IsActive == 1 {
+				obj, err := repo.GetApiKeyByKey(key)
+				if err == nil && obj == nil {
+					if hashed, hashErr := repo.FindApiKeyByLookup(keikey.LookupHash(key)); hashErr == nil && hashed != nil && verifyApiKey(key, hashed) {
+						obj = hashed
+					}
+				}
+				if err == nil && obj != nil && obj.IsActive == 1 && !isApiKeyExpired(obj, time.Now()) {
 					next.ServeHTTP(w, r)
 					return
 				}

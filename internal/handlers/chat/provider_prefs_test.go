@@ -3,6 +3,8 @@ package chat
 import (
 	"strings"
 	"testing"
+
+	"9router/proxy/internal/providers"
 )
 
 // alias: the repo's own alias table maps "oa" → "openai"; tests lean on it
@@ -23,6 +25,7 @@ func TestParseProviderPreferences(t *testing.T) {
 		completionCap     *float64
 		requireParameters bool
 		wantRequirements  map[string]bool
+		sort              string
 	}{
 		{
 			name:   "absent object is inert",
@@ -51,6 +54,34 @@ func TestParseProviderPreferences(t *testing.T) {
 			body:   `{"provider":{"order":["groq","openai"]}}`,
 			active: true,
 			order:  []string{"groq", "openai"},
+		},
+		{
+			name:   "sort price activates and parses",
+			body:   `{"provider":{"sort":"price"}}`,
+			active: true,
+			sort:   "price",
+		},
+		{
+			// The spelling is normalized: a client may capitalize the
+			// metric and the gateway still knows which one it is.
+			name:   "sort latency normalizes",
+			body:   `{"provider":{"sort":" LATENCY "}}`,
+			active: true,
+			sort:   "latency",
+		},
+		{
+			// A misspelled metric reads exactly like an absent one,
+			// the same fail-open shape the max_price ceiling already
+			// uses for a malformed axis: the request keeps its
+			// historical path instead of failing.
+			name:   "a misspelled sort value arms nothing",
+			body:   `{"provider":{"sort":"throughpu"}}`,
+			active: false,
+		},
+		{
+			name:   "a sort value outside the metric set is inert",
+			body:   `{"provider":{"sort":"none"}}`,
+			active: false,
 		},
 		{
 			name:    "allow_fallbacks false activates",
@@ -173,6 +204,9 @@ func TestParseProviderPreferences(t *testing.T) {
 					t.Errorf("Requirements[%q] = %v, want %v", k, got.Requirements[k], v)
 				}
 			}
+			if got.Sort != tt.sort {
+				t.Errorf("Sort = %q, want %q", got.Sort, tt.sort)
+			}
 		})
 	}
 }
@@ -207,6 +241,38 @@ func TestProviderPreferencesMaxPriceReachesTheCacheKey(t *testing.T) {
 	inert := parseProviderPreferences([]byte(`{"model":"m"}`))
 	if key := inert.canonical(); key != nil {
 		t.Errorf("a request without a steer changed the cache key: %s", key)
+	}
+}
+
+// TestProviderPreferencesSortReachesTheCacheKey pins that the sort
+// metric is part of the steer in its own right, so both caches key it:
+// two requests differing only in how they ranked the same providers can
+// be served by different ones, so a cached answer to one must never
+// reach the other.
+func TestProviderPreferencesSortReachesTheCacheKey(t *testing.T) {
+	price := parseProviderPreferences([]byte(`{"provider":{"sort":"price"}}`))
+	key := price.canonical()
+	if len(key) == 0 {
+		t.Fatal("an armed sort rendered no canonical key bytes, so both caches would share one key with an unsorted request")
+	}
+	if !strings.Contains(string(key), `"sort":"price"`) {
+		t.Errorf("canonical key %s does not name the metric", key)
+	}
+
+	latency := parseProviderPreferences([]byte(`{"provider":{"sort":"latency"}}`))
+	if string(latency.canonical()) == string(key) {
+		t.Error("a price-sorted request and a latency-sorted request shared one cache key")
+	}
+
+	// Off by default and, when off, not in the key at all: an ordinary
+	// request keeps exactly its historical cache key.
+	off := parseProviderPreferences([]byte(`{"provider":{"order":["groq"]}}`))
+	if strings.Contains(string(off.canonical()), "sort") {
+		t.Error("a steer without sort changed its cache key bytes")
+	}
+	inert := parseProviderPreferences([]byte(`{"provider":{"sort":"typo"}}`))
+	if key := inert.canonical(); key != nil {
+		t.Errorf("a misspelled sort value armed the steer: %s", key)
 	}
 }
 
@@ -345,6 +411,20 @@ func TestStripProviderPreferencesField(t *testing.T) {
 }
 
 func TestProviderPreferencesFilterCandidates(t *testing.T) {
+	// The static capability table defaults Tools to true, so this fixture's
+	// "without tools" model is expressed the only way the model editor can
+	// still say it: a sparse override that pins tools false for that row.
+	providers.InstallModelCapsOverrideLoader(func() (map[string]string, error) {
+		return map[string]string{"groq|big-pickle": `{"tools":false}`}, nil
+	})
+	t.Cleanup(func() {
+		providers.InstallModelCapsOverrideLoader(func() (map[string]string, error) {
+			return map[string]string{}, nil
+		})
+		providers.InvalidateModelCapsOverrideCache()
+	})
+	providers.ReloadModelCapsOverrides()
+
 	// "oa" is both a registry alias (→ openai) and, here, a custom node
 	// prefix — the shadowing rule the filter must respect.
 	nodes := map[string]string{"myprefix": "my-custom-node", "oa": "oa-node"}
@@ -497,9 +577,9 @@ func TestProviderPreferencesFilterCandidates(t *testing.T) {
 			want:       []string{"groq/big-pickle"},
 		},
 		{
-			// deepseek-chat declares tools and big-pickle does not, so a
-			// request that sent tools drops the member that cannot answer it
-			// rather than letting upstream 400 on it.
+			// deepseek-chat keeps tools and big-pickle's override turns tools
+			// off, so a request that sent tools drops the member that
+			// cannot answer it rather than letting upstream 400 on it.
 			name: "require_parameters drops the member without tools",
 			prefs: providerPreferences{
 				RequireParameters: true,
@@ -664,10 +744,10 @@ func TestProviderPreferencesAllowsSingle(t *testing.T) {
 			wantErr:  true,
 		},
 		{
-			// big-pickle declares no tools, so a request that sent them must
-			// not have its single model dispatched a parameter it ignores.
+			// big-pickle declares no vision, so a request that requires it
+			// must not dispatch a model that cannot read it.
 			name:     "a single model missing the required parameter is rejected",
-			prefs:    providerPreferences{RequireParameters: true, Requirements: map[string]bool{"tools": true}},
+			prefs:    providerPreferences{RequireParameters: true, Requirements: map[string]bool{"vision": true}},
 			provider: "groq",
 			model:    "big-pickle",
 			wantErr:  true,
@@ -680,7 +760,7 @@ func TestProviderPreferencesAllowsSingle(t *testing.T) {
 		},
 		{
 			// Armed with nothing detected is vacuous, not fatal: big-pickle
-			// would fail a tools requirement, and this request has none.
+			// would fail a vision requirement, and this request has none.
 			name:     "an armed requirement with nothing detected permits",
 			prefs:    providerPreferences{RequireParameters: true, Requirements: map[string]bool{}},
 			provider: "groq",
@@ -701,6 +781,30 @@ func TestProviderPreferencesAllowsSingle(t *testing.T) {
 				t.Fatalf("allowsSingle(%q) error = %v, wantErr %v", tt.provider, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// The static capability table defaults Tools to true and the model editor's
+// sparse override is the one place an operator can still switch it off, so the
+// tools requirement keeps its fail-closed rejection after the default merge.
+func TestProviderPreferencesToolsRequirementRejectsOperatorDisabledTools(t *testing.T) {
+	providers.InstallModelCapsOverrideLoader(func() (map[string]string, error) {
+		return map[string]string{"groq|big-pickle": `{"tools":false}`}, nil
+	})
+	t.Cleanup(func() {
+		providers.InstallModelCapsOverrideLoader(func() (map[string]string, error) {
+			return map[string]string{}, nil
+		})
+		providers.InvalidateModelCapsOverrideCache()
+	})
+	providers.ReloadModelCapsOverrides()
+
+	prefs := providerPreferences{
+		RequireParameters: true,
+		Requirements:      map[string]bool{"tools": true},
+	}
+	if err := prefs.allowsSingle("groq", "big-pickle", nil); err == nil {
+		t.Fatal("allowsSingle accepted a model whose operator override disabled tools")
 	}
 }
 
@@ -731,19 +835,19 @@ func TestProviderPreferencesReorder(t *testing.T) {
 	candidates := []string{"deepseek/deepseek-chat", "groq/llama-3.3-70b-versatile"}
 
 	t.Run("order moves its provider first, stably", func(t *testing.T) {
-		got := providerPreferences{Order: []string{"groq"}}.reorder(candidates, nodes)
+		got := providerPreferences{Order: []string{"groq"}}.reorder(candidates, nodes, sortMetrics{})
 		if strings.Join(got, ",") != "groq/llama-3.3-70b-versatile,deepseek/deepseek-chat" {
 			t.Errorf("reorder() = %v, want the ordered provider first", got)
 		}
 	})
 	t.Run("no order leaves the strategy's ranking untouched", func(t *testing.T) {
-		got := providerPreferences{Ignore: []string{"x"}}.reorder(candidates, nodes)
+		got := providerPreferences{Ignore: []string{"x"}}.reorder(candidates, nodes, sortMetrics{})
 		if strings.Join(got, ",") != strings.Join(candidates, ",") {
 			t.Errorf("reorder() = %v, want the input order unchanged", got)
 		}
 	})
 	t.Run("a single candidate is returned as-is", func(t *testing.T) {
-		got := providerPreferences{Order: []string{"groq"}}.reorder(candidates[:1], nodes)
+		got := providerPreferences{Order: []string{"groq"}}.reorder(candidates[:1], nodes, sortMetrics{})
 		if len(got) != 1 || got[0] != candidates[0] {
 			t.Errorf("reorder() = %v, want the single candidate unchanged", got)
 		}
@@ -754,7 +858,7 @@ func TestProviderPreferencesReorder(t *testing.T) {
 	t.Run("a node prefix is not alias-folded into the registry provider's rank", func(t *testing.T) {
 		aliasNodes := map[string]string{"oa": "oa-node"}
 		got := providerPreferences{Order: []string{"openai", "deepseek"}}.reorder(
-			[]string{"oa/some-model", "deepseek/deepseek-chat"}, aliasNodes)
+			[]string{"oa/some-model", "deepseek/deepseek-chat"}, aliasNodes, sortMetrics{})
 		if strings.Join(got, ",") != "deepseek/deepseek-chat,oa/some-model" {
 			t.Errorf("reorder() = %v, want deepseek ranked first and the oa node unranked", got)
 		}
@@ -762,7 +866,7 @@ func TestProviderPreferencesReorder(t *testing.T) {
 	t.Run("the literal prefix spelling still ranks the node", func(t *testing.T) {
 		aliasNodes := map[string]string{"oa": "oa-node"}
 		got := providerPreferences{Order: []string{"oa", "deepseek"}}.reorder(
-			[]string{"deepseek/deepseek-chat", "oa/some-model"}, aliasNodes)
+			[]string{"deepseek/deepseek-chat", "oa/some-model"}, aliasNodes, sortMetrics{})
 		if strings.Join(got, ",") != "oa/some-model,deepseek/deepseek-chat" {
 			t.Errorf("reorder() = %v, want the oa node ranked first", got)
 		}
