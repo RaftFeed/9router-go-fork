@@ -393,6 +393,18 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 				targetURL = desearchURL
 				finalBody = nil
 			}
+			// Jina's search lane is a GET with the query in the path
+			// (s.jina.ai/<query>); the POST body is unreadable upstream.
+			if endpoint == "/v1/search" && providerCfg.SearchMethod == "GET" && subInfo.Provider == "jina-reader" {
+				jinaURL, jerr := jinaSearchParams(targetURL, body)
+				if jerr != nil {
+					lastErr = jerr.Error()
+					lastStatus = http.StatusBadRequest
+					continue
+				}
+				targetURL = jinaURL
+				finalBody = nil
+			}
 			req, err := http.NewRequestWithContext(r.Context(), method, targetURL, bytes.NewReader(finalBody))
 			if err != nil {
 				lastErr = err.Error()
@@ -409,6 +421,9 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 			req.Header.Del("Cookie")
 			req.Header.Del("Proxy-Authorization")
 			handlerutil.SetAuthHeader(req, apiKey, providerCfg.AuthHeader, providerCfg.AuthScheme)
+			if subInfo.Provider == "jina-reader" {
+				req.Header.Set("X-Respond-With", "no-content")
+			}
 			client, clientErr := h.ChatH.GetClientForConnection(connData)
 			if clientErr != nil {
 				lastErr = clientErr.Error()
@@ -439,6 +454,16 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 					errText = resp.Status
 				}
 				log.Warn("media", "upstream combo error", "endpoint", endpoint, "provider", subInfo.Provider, "model", subInfo.Model, "conn", conn.ID[:min(8, len(conn.ID))], "status", resp.StatusCode, "body", errText)
+				// Park the failed seat the way tryMediaForwardConn does:
+				// classify the error, then lock the connection for this
+				// model so the next request skips the dead seat instead of
+				// paying its upstream round trip again.
+				backoff := 0
+				if conn != nil && h.Repo != nil {
+					backoff = h.Repo.GetConnectionBackoffLevel(r.Context(), conn.ID)
+				}
+				snippet := string(errBody[:min(500, len(errBody))])
+				classification := providers.ClassifyErrorForProvider(resp.StatusCode, snippet, backoff, subInfo.Provider, errBody)
 				// Upstream parity (videoGeneration CREATE_ROTATION_STATUSES):
 				// billable video creation must not rotate on 5xx — the job
 				// may already exist upstream. Auth/quota errors rotate.
@@ -446,6 +471,10 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 					lastErr = fmt.Sprintf("upstream status %d: %s", resp.StatusCode, errText[:min(200, len(errText))])
 					lastStatus = resp.StatusCode
 					break
+				}
+				if classification.ShouldFallback && conn != nil && h.Repo != nil && !handlerutil.IsProbeContext(r.Context()) {
+					cooldownSec := max(classification.CooldownMs/1000, 1)
+					_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, mediaFailureLockModel(endpoint, subInfo.Provider, subInfo.Model), cooldownSec, classification.NewBackoffLevel)
 				}
 				lastErr = fmt.Sprintf("upstream status %d: %s", resp.StatusCode, errText[:min(200, len(errText))])
 				lastStatus = resp.StatusCode

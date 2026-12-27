@@ -80,6 +80,7 @@ func coreSchema() []tableDef {
 			},
 			indexes: []string{
 				"CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)",
+				"CREATE INDEX IF NOT EXISTS idx_ak_lookup ON apiKeys(lookupHash)",
 			},
 		},
 		{
@@ -107,6 +108,20 @@ func coreSchema() []tableDef {
 			},
 			indexes: []string{
 				"CREATE INDEX IF NOT EXISTS idx_ts_expires ON thoughtSignatures(expiresAt)",
+			},
+		},
+		{
+			name: "thinkingCache",
+			columns: [][2]string{
+				{"key", "TEXT PRIMARY KEY"},
+				{"kind", "TEXT NOT NULL"},
+				{"expiresAt", "TEXT NOT NULL"},
+				{"sizeBytes", "INTEGER NOT NULL"},
+				{"payload", "TEXT NOT NULL"},
+				{"updatedAt", "TEXT NOT NULL"},
+			},
+			indexes: []string{
+				"CREATE INDEX IF NOT EXISTS idx_tc_expires ON thinkingCache(expiresAt)",
 			},
 		},
 		{
@@ -307,6 +322,7 @@ func coreSchema() []tableDef {
 				{"storedAt", "TEXT NOT NULL"},
 				{"hitCount", "INTEGER DEFAULT 0"},
 				{"tokensSaved", "INTEGER DEFAULT 0"},
+				{"ttlMs", "INTEGER"},
 			},
 			indexes: []string{
 				"CREATE INDEX IF NOT EXISTS idx_sce_model ON semanticCacheEntries(model)",

@@ -98,7 +98,6 @@ func (h *DashboardHandler) HandleSyncProviderModels(w http.ResponseWriter, r *ht
 	})
 }
 
-// errText renders an optional error for a JSON field.
 func errText(err error) string {
 	if err == nil {
 		return ""
@@ -132,7 +131,11 @@ func (h *DashboardHandler) refreshedLiveIDs(conn *models.ProviderConnection) (ma
 	live := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if id != "" {
-			live[id] = true
+			// Key the way deprecations are keyed, exactly like
+			// fetchLiveModelIDs does: RetainLiveModels matches
+			// DeprecationKey(provider, model), so a raw id never clears a
+			// badge.
+			live[providers.DeprecationKey(conn.Provider, id)] = true
 		}
 	}
 	return live, true
@@ -182,9 +185,6 @@ func (h *DashboardHandler) fetchLiveModelIDs(r *http.Request, conn *models.Provi
 	return live, nil, true
 }
 
-// modelsCapture is a ResponseWriter that keeps what the discovery handler wrote
-// instead of sending it anywhere, so sync can reuse that handler and read the
-// catalogue off it.
 type modelsCapture struct {
 	header http.Header
 	status int

@@ -90,6 +90,7 @@ var postgresTables = []pgTableDef{
 		},
 		indexes: []string{
 			"CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)",
+			"CREATE INDEX IF NOT EXISTS idx_ak_lookup ON apiKeys(lookupHash)",
 		},
 	},
 	{
@@ -117,6 +118,20 @@ var postgresTables = []pgTableDef{
 		},
 		indexes: []string{
 			"CREATE INDEX IF NOT EXISTS idx_ts_expires ON thoughtSignatures(expiresAt)",
+		},
+	},
+	{
+		name: "thinkingCache",
+		columns: []pgColumn{
+			{"key", "TEXT PRIMARY KEY"},
+			{"kind", "TEXT NOT NULL"},
+			{"expiresAt", "TEXT NOT NULL"},
+			{"sizeBytes", "BIGINT NOT NULL"},
+			{"payload", "TEXT NOT NULL"},
+			{"updatedAt", "TEXT NOT NULL"},
+		},
+		indexes: []string{
+			"CREATE INDEX IF NOT EXISTS idx_tc_expires ON thinkingCache(expiresAt)",
 		},
 	},
 	{
@@ -270,6 +285,7 @@ var postgresTables = []pgTableDef{
 			{"storedAt", "TEXT NOT NULL"},
 			{"hitCount", "INTEGER DEFAULT 0"},
 			{"tokensSaved", "INTEGER DEFAULT 0"},
+			{"ttlMs", "INTEGER"},
 		},
 		indexes: []string{
 			"CREATE INDEX IF NOT EXISTS idx_sce_model ON semanticCacheEntries(model)",
@@ -444,6 +460,7 @@ var postgresTables = []pgTableDef{
 		columns: []pgColumn{
 			{"keyId", "TEXT PRIMARY KEY"},
 			{"tokens", "BIGINT NOT NULL DEFAULT 0"},
+			{"costMicros", "BIGINT NOT NULL DEFAULT 0"},
 			{"updatedAt", "TEXT NOT NULL"},
 		},
 	},
@@ -452,6 +469,7 @@ var postgresTables = []pgTableDef{
 		columns: []pgColumn{
 			{"providerId", "TEXT PRIMARY KEY"},
 			{"tokens", "BIGINT NOT NULL DEFAULT 0"},
+			{"costMicros", "BIGINT NOT NULL DEFAULT 0"},
 			{"updatedAt", "TEXT NOT NULL"},
 		},
 	},
@@ -751,9 +769,3 @@ var postgresTables = []pgTableDef{
 		},
 	},
 }
-
-// Teams port (issue #2676): the team row and the per-key billing
-// history. Membership is the open binding (valid_to IS NULL); the
-// one-active-binding-per-key partial unique index is what turns a
-// concurrent reassignment into a retryable conflict instead of a
-// silent overwrite.

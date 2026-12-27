@@ -825,6 +825,32 @@ export function updateRouterModel(
   return updated
 }
 
+/**
+ * Shared optimistic-write discipline for the policy saves in CombosView:
+ * apply `updated` immediately, and when the server refuses the patch put
+ * `previous` back — unless a newer write has already landed on top — and
+ * surface the failure through `onError`, so a refused save can never
+ * silently persist on screen. Returns whether the patch was accepted.
+ */
+export async function optimisticPatch<T>(opts: {
+  previous: T
+  updated: T
+  get: () => T
+  set: (v: T) => void
+  patch: (v: T) => Promise<unknown>
+  onError: (message: string) => void
+}): Promise<boolean> {
+  opts.set(opts.updated)
+  try {
+    await opts.patch(opts.updated)
+    return true
+  } catch (e) {
+    if (opts.get() === opts.updated) opts.set(opts.previous)
+    opts.onError(e instanceof Error ? e.message : String(e))
+    return false
+  }
+}
+
 /** The policy chip label a smart combo card shows (upstream getPolicyBadgeLabel). */
 export function smartPolicyLabel(info: ComboStrategyInfo): string {
   const policy = info.smartPolicy || (info.sessionSticky === false ? 'per-turn' : 'smart')
@@ -845,14 +871,22 @@ export function smartPolicyLabel(info: ComboStrategyInfo): string {
  * a node's own prefix replaces the raw id; otherwise the stored value is
  * returned unchanged so nothing is hidden when the mapping is unavailable.
  * Issue #1258: badges on combo cards were rendering the raw row id.
+ *
+ * A connection-pinned member ("<connection-id>/<model>") gets the same
+ * treatment from `connectionLabels`, so a pin reads as the account it names.
  */
-export function displayModelInCombo(model: string, providerNodes?: ProviderNode[]): string {
+export function displayModelInCombo(
+  model: string,
+  providerNodes?: ProviderNode[],
+  connectionLabels?: { id: string; label: string }[],
+): string {
   const slash = model.indexOf('/')
   if (slash <= 0) return model
   const provider = model.slice(0, slash)
   const rest = model.slice(slash + 1)
   if (!provider || !rest) return model
   const node = providerNodes?.find((n) => n.id === provider)
-  const display = node?.prefix || provider
+  const pinned = connectionLabels?.find((c) => c.id === provider)
+  const display = node?.prefix || pinned?.label || provider
   return `${display}/${rest}`
 }

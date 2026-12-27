@@ -25,6 +25,10 @@ export const PROVIDER_ID_TO_ALIAS: Record<string, string> = {
   "totu-ai": "totu-ai",
   "nodecode": "nodecode",
   "atlara": "atlara",
+  "hopscotch": "hopscotch",
+  "sidehop": "sidehop",
+  "martllm": "martllm",
+  "scrokroad": "scrokroad",
   "tokenharbor": "tokenharbor",
   "alicode": "alicode",
   "alicode-intl": "alicode-intl",
@@ -977,6 +981,10 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
       "name": "Claude Fable 5.2"
     },
     {
+      "id": "claude-opus-5-6",
+      "name": "Claude Opus 5.6"
+    },
+    {
       "id": "claude-opus-5-5",
       "name": "Claude Opus 5.5"
     },
@@ -987,6 +995,10 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     {
       "id": "claude-fable-5",
       "name": "Claude Fable 5"
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "name": "Claude Sonnet 5.6"
     },
     {
       "id": "claude-sonnet-5-5",
@@ -1798,6 +1810,174 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
       "name": "GLM 5.3"
     }
   ],
+  "hopscotch": [
+    {
+      "id": "z-ai/glm-5.3",
+      "name": "GLM-5.3"
+    },
+    {
+      "id": "google-aistudio/gemini-4-neon",
+      "name": "Gemini 4 Neon"
+    }
+  ],
+  "sidehop": [
+    {
+      "id": "deepseek-v4.1-flash-1214",
+      "name": "DeepSeek V4.1 Flash 1214"
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro"
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "name": "DeepSeek V4 Pro"
+    },
+    {
+      "id": "deepseek-v3.2",
+      "name": "DeepSeek V3.2"
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash 1017"
+    },
+    {
+      "id": "kimi-k3",
+      "name": "Kimi K3"
+    },
+    {
+      "id": "glm-5.4",
+      "name": "GLM 5.4"
+    },
+    {
+      "id": "glm-5.3",
+      "name": "GLM 5.3"
+    },
+    {
+      "id": "glm-5.3-flash",
+      "name": "GLM 5.3 Flash"
+    },
+    {
+      "id": "minimax-m3.1-flash",
+      "name": "MiniMax M3.1 Flash"
+    },
+    {
+      "id": "muse-ember-1.1",
+      "name": "Muse Ember 1.1"
+    },
+    {
+      "id": "mistral-5-flash",
+      "name": "Mistral 5 Flash"
+    },
+    {
+      "id": "muse-glimmer-1.5",
+      "name": "Muse Glimmer 1.5"
+    },
+    {
+      "id": "gpt-oss-120b",
+      "name": "GPT-OSS 120B"
+    },
+    {
+      "id": "gpt-oss-20b",
+      "name": "GPT-OSS 20B"
+    },
+    {
+      "id": "qwen3.5-9b",
+      "name": "Qwen3.5 9B"
+    },
+    {
+      "id": "qwen3-235b-a22b-2507",
+      "name": "Qwen3 235B A22B 2507"
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4 35B A3B"
+    },
+    {
+      "id": "gemma-4-31b",
+      "name": "Gemma 4 31B"
+    },
+    {
+      "id": "gemma-4-26b-a4b",
+      "name": "Gemma 4 26B A4B"
+    },
+    {
+      "id": "deepseek-v4.1-flash-uncensored",
+      "name": "DeepSeek V4.1 Flash Uncensored"
+    },
+    {
+      "id": "glm-5.3-flash-uncensored",
+      "name": "GLM 5.3 Flash Uncensored"
+    },
+    {
+      "id": "abliterated-large-flash-v2",
+      "name": "Abliterated Large Flash V2"
+    },
+    {
+      "id": "abliterated-large-v2",
+      "name": "Abliterated Large V2"
+    },
+    {
+      "id": "abliterated-large-flash",
+      "name": "Abliterated Large Flash"
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017-uncensored",
+      "name": "DeepSeek V4.1 Flash 1017 Uncensored"
+    },
+    {
+      "id": "qwen3.6-plus-uncensored",
+      "name": "Qwen3.6 Plus Uncensored"
+    },
+    {
+      "id": "gemma-4-26b-a4b-uncensored",
+      "name": "Gemma 4 26B A4B Uncensored"
+    },
+    {
+      "id": "glm-4.7-flash-heretic",
+      "name": "GLM 4.7 Flash Heretic"
+    },
+    {
+      "id": "venice-uncensored-1.2",
+      "name": "Venice Uncensored 1.2"
+    },
+    {
+      "id": "venice-uncensored-role-play",
+      "name": "Venice Uncensored Role Play"
+    },
+    {
+      "id": "kimi-k3.1-pro-abliterated",
+      "name": "Kimi K3.1 Pro Abliterated"
+    }
+  ],
+  "martllm": [
+    {
+      "id": "deepseek/deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "z-ai/glm-5.3",
+      "name": "GLM 5.3"
+    }
+  ],
+  "scrokroad": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "glm-5.3-flash-uncensored",
+      "name": "GLM-5.3 Flash Uncensored"
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro"
+    }
+  ],
   "totu-ai": [
     {
       "id": "openai/gpt-5",
@@ -1955,6 +2135,14 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
       "id": "nvidia/nemotron-3-ultra-550b-a55b",
       "name": "Nemotron 3 Ultra"
     },
+     {
+      "id": "google/gemini-4-carbon",
+      "name": "Gemini 4 Carbon"
+    },
+    {
+      "id": "claude-fable-5-2",
+      "name": "Claude Fable 5.2"
+    }
   ],
 
   "commandcode-go": [
@@ -2517,6 +2705,34 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     {
       "id": "default",
       "name": "Auto (Server Picks)"
+    },
+    {
+      "id": "grok-4.7",
+      "name": "Grok 4.7"
+    },
+    {
+      "id": "grok-4.6",
+      "name": "Grok 4.6"
+    },
+    {
+      "id": "grok-4.5",
+      "name": "Grok 4.5"
+    },
+    {
+      "id": "grok-4",
+      "name": "Grok 4"
+    },
+    {
+      "id": "grok-3",
+      "name": "Grok 3"
+    },
+    {
+      "id": "grok-composer-2.5",
+      "name": "Grok Composer 2.5"
+    },
+    {
+      "id": "grok-composer-2",
+      "name": "Grok Composer 2"
     },
     {
       "id": "claude-4.5-opus-high-thinking",
@@ -3520,6 +3736,10 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     {
       "id": "grok-build",
       "name": "Grok Build"
+    },
+    {
+      "id": "grok-4.7",
+      "name": "Grok 4.7"
     },
     {
       "id": "grok-4.5",
