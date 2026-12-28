@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+  # Nightly runs keep lint, integration and both race checks. The build,
+  # platform and dashboard checks already run on pushes and PRs.
   # Nightly full race sweep. The `race` job below races only the packages a PR
   # changes, so a race introduced in package A but only exercised by package
   # B's tests would pass the PR. This schedule is the backstop: the whole
@@ -259,6 +262,7 @@ jobs:
           echo "changelog fragment present."
 
   test:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -398,6 +402,7 @@ jobs:
   # count-based partition is already close to even. Revisit if one shard
   # consistently lags.
   e2e:
+    if: github.event_name != 'schedule'
     name: Dashboard E2E (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     strategy:
@@ -449,6 +454,7 @@ jobs:
   # job stays cheap; the goal is catching OS-conditional regressions, not
   # running the whole suite twice.
   windows-service:
+    if: github.event_name != 'schedule'
     name: Service tests (Windows)
     runs-on: windows-latest
     steps:
@@ -737,6 +743,7 @@ jobs:
   # stayed invisible until a release, where the only fix is re-tagging. This
   # job builds the image on every PR and pushes nothing.
   docker:
+    if: github.event_name != 'schedule'
     name: Build Docker image (verify only)
     runs-on: ubuntu-latest
     steps:
@@ -786,6 +793,7 @@ jobs:
   # This job runs the same `make cross` and then asserts what the artifacts have
   # to be, so a broken target fails on the PR that breaks it.
   cross:
+    if: github.event_name != 'schedule'
     name: Cross-compile
     runs-on: ubuntu-latest
     steps:
@@ -935,6 +943,7 @@ jobs:
   # scratch (Go's build cache is keyed per target). AGENTS.md §4.I makes it
   # CI's job for exactly that reason.
   portability:
+    if: github.event_name != 'schedule'
     name: Portability sweep
     runs-on: ubuntu-latest
     steps:

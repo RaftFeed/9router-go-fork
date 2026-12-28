@@ -2,7 +2,6 @@ package chat
 
 import (
 	"encoding/json"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -27,26 +26,9 @@ func detailPayloadFixture(maskedKey string, messages []any) map[string]any {
 	}
 }
 
-func allocBytesPerCall(t *testing.T, warmup, runs int, fn func()) float64 {
-	t.Helper()
-	for range warmup {
-		fn()
-	}
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		fn()
-	}
-	runtime.ReadMemStats(&after)
-	return float64(after.TotalAlloc-before.TotalAlloc) / float64(runs)
-}
-
-// TestRedactStoredSecretsSkipsWalkWhenOnlyTheMaskedKeyCarriesALiteral pins the
-// fast path #1737 added. MaskAPIKey keeps the key's first 8 runes, so a stored
-// detail's `sk-…` prefix carries a gate literal, and a request whose detail
-// holds no real credential must not pay the detector walk for it: the bytes a
-// call allocates stay at marshal scale, not walk scale.
+// A gateway-masked key alone must not trigger a full detector walk (#1737).
+// Assert the gate and the actual decode path directly. Process-wide allocation
+// counters also include unrelated goroutines and vary across platforms.
 func TestRedactStoredSecretsSkipsWalkWhenOnlyTheMaskedKeyCarriesALiteral(t *testing.T) {
 	payload := detailPayloadFixture(maskAPIKey("sk-mock-key-1234"),
 		[]any{map[string]any{"role": "user", "content": "Hello"}})
@@ -55,23 +37,27 @@ func TestRedactStoredSecretsSkipsWalkWhenOnlyTheMaskedKeyCarriesALiteral(t *test
 		t.Fatalf("marshal: %v", err)
 	}
 	if !guardrails.HasSecretShape(raw) {
-		t.Skip("this payload does not even fire the gate, so the fast path is not exercised")
+		t.Fatal("fixture must trigger the gate before excluding the masked key")
 	}
 
-	marshalCost := allocBytesPerCall(t, 20, 200, func() {
-		_, _ = json.Marshal(payload)
-	})
-	redactCost := allocBytesPerCall(t, 20, 200, func() {
-		if got := redactStoredSecrets(payload); len(got) == 0 {
-			t.Errorf("redactStoredSecrets returned an empty payload")
-		}
-	})
+	gate := marshalForSecretGate(payload)
+	if len(gate) == 0 || guardrails.HasSecretShape(gate) {
+		t.Fatal("the masked key alone must leave the secret gate closed")
+	}
 
-	// The walk decodes the payload into a generic tree and re-runs every
-	// detector over every string, which costs several times one marshal.
-	// Skipping it must leave the call near marshal scale.
-	if redactCost > 3*marshalCost {
-		t.Fatalf("redactStoredSecrets allocated %.0f bytes per call with no credential in the payload (one marshal costs %.0f): the detector walk is still running on the gateway's own masked key", redactCost, marshalCost)
+	// The slow path decodes into map[string]any, losing the typed token map.
+	got := redactStoredSecrets(payload)
+	if _, ok := got["tokens"].(map[string]int); !ok {
+		t.Fatalf("clean payload was decoded again: tokens type = %T", got["tokens"])
+	}
+}
+
+func BenchmarkRedactStoredSecretsMaskedKey(b *testing.B) {
+	payload := detailPayloadFixture(maskAPIKey("sk-mock-key-1234"),
+		[]any{map[string]any{"role": "user", "content": "Hello"}})
+	b.ReportAllocs()
+	for b.Loop() {
+		redactStoredSecrets(payload)
 	}
 }
 

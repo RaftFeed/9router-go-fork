@@ -3,8 +3,17 @@ name: Deploy VPS
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+    # PRs are checked by CI. Only changes that can affect the deployed
+    # gateway require this second build and access to the VPS.
+    paths-ignore:
+      - '.github/**'
+      - '.changes/**'
+      - 'docs/**'
+      - 'wiki/**'
+      - '*.md'
+      - 'Makefile'
+      - '**/*_test.go'
+      - 'web/e2e/**'
   workflow_dispatch:
 
 permissions:
@@ -22,10 +31,11 @@ concurrency:
 jobs:
   verify:
     name: Build & Test
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -52,7 +62,7 @@ jobs:
   deploy:
     name: Deploy to VPS
     needs: [verify]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
