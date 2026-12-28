@@ -13,7 +13,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import type { Page } from '@playwright/test'
+import { expect as expectLocator, type Page } from '@playwright/test'
 
 import { startDashboard, type Dashboard } from './harness'
 
@@ -83,8 +83,7 @@ describe('provider thinking selector (#1214)', () => {
       expect(afterSave.providerThinking?.[nodeId]?.mode).toBe('off')
 
       await page.reload()
-      await thinkingSelect.waitFor()
-      expect(await thinkingSelect.inputValue()).toBe('off')
+      await expectLocator(thinkingSelect).toHaveValue('off', { timeout: 10_000 })
 
       await Promise.all([
         page.waitForResponse(
@@ -128,8 +127,7 @@ describe('provider thinking selector (#1214)', () => {
       ])
 
       await page.reload()
-      await thinkingSelect.waitFor()
-      expect(await thinkingSelect.inputValue()).toBe('off')
+      await expectLocator(thinkingSelect).toHaveValue('off', { timeout: 10_000 })
 
       const modelIds = await page.evaluate(() =>
         Array.from(document.querySelectorAll('code'))
