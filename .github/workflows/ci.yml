@@ -486,48 +486,19 @@ jobs:
   # tracker ring, per-handler sticky account state, SSE pumps, connection
   # cooldown maps, and the pool-ID cache on Repo.
   #
-  # -race needs cgo, and it needs the SPA compiled: internal/app imports the
-  # handlers, they import web, and web/embed.go fails to build without
-  # web/dist. This runs as its own job rather than a step in `test` so a race
-  # report names itself in the checks list, and so a flaky assertion and a
-  # real race do not hide behind each other in one log.
-  #
-  # -count=1 defeats the cache so every PR re-runs it. -timeout 20m: the
-  # per-package ceiling has to clear the slowest package on the slowest
-  # runner, not the average one. internal/handlers/chat measured 407s,
-  # 589.8s and 590.7s under -race on 2026-11-26 (three runners, commits on
-  # main), so 10m left 1.6% headroom and timed out on slower-than-average
-  # machines (PR #1481's red Race detector run is that timeout, not a
-  # race). 20m restores a 2x margin over the worst observed time and still
-  # bounds a genuine hang. -race is roughly an order of magnitude slower
-  # than an un-raced build, and internal/handlers/chat alone takes ~100s
-  # without it.
-  #
-  # Package selection (2026-12-12): on a PR this job races only the packages
-  # the PR changes. The full ./... sweep was the pipeline's critical path —
-  # 866s of a 997s run (48959947236), with handlers/chat 649s,
-  # handlers/dashboard 427s and internal/db 331s making 69% of the 2033s
-  # package total. Widening to dependents does not help: measured against
-  # those durations, the providers+executor commit (5a7510318) is 57s
-  # changed-only but 1829s with direct dependents and 1920s transitive,
-  # because the handlers import nearly everything — the dependent closure of
-  # a leaf change is most of the tree, including all three slow packages.
-  # Changed-only is also the set whose code the diff actually altered; a
-  # race report from an untouched package on a PR is noise the author cannot
-  # act on.
-  #
-  # The gap is bounded and backstopped: a race introduced in package A but
-  # only exercised by package B's tests is caught by the push-to-main run
-  # and the nightly schedule below, both of which still run the full sweep.
-  # A PR that changes no Go files (docs, web, workflows) races nothing and
-  # this job skips its test step in seconds.
-  #
-  #   pull_request  changed packages only
-  #   push (main)   ./... (merge backstop)
-  #   schedule      ./... (nightly)
+  # Chat took 26 minutes on its own package clock and exceeded 30 minutes
+  # on a slower runner (run 52238102275). Give it a separate runner so it
+  # doesn't compete with dashboard and db. Always collect both results.
+  # PRs retain a single changed-package check. Push and nightly runs cover
+  # every package, including races exercised only by dependent packages.
   race:
-    name: Race detector
+    name: ${{ matrix.scope == 'changed' && 'Race detector' || format('Race detector ({0})', matrix.scope) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: ${{ fromJSON(github.event_name == 'pull_request' && '["changed"]' || '["chat","rest"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -585,17 +556,23 @@ jobs:
       # with packages that carry tests. `go list` on each changed directory
       # (not ./<dir>/...) so a change in internal/handlers/chat races chat
       # itself and not its subpackages, which the diff did not touch.
-      # Push/schedule: ./... unchanged.
+      # Push/schedule: exclude only the exact chat package from the rest.
       - name: Resolve race package list
         id: pkgs
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          SCOPE: ${{ matrix.scope }}
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          if [ "${EVENT_NAME}" != "pull_request" ]; then
-            echo "pkgs=./..." >> "$GITHUB_OUTPUT"
-            echo "race scope: full ./... (${EVENT_NAME})"
+          if [ "$SCOPE" != "changed" ]; then
+            chat="$(go list -race ./internal/handlers/chat)"
+            case "$SCOPE" in
+              chat) pkgs="$chat" ;;
+              rest) pkgs="$(go list -race ./... | grep -Fvx "$chat" | paste -sd ' ' -)" ;;
+              *) exit 1 ;;
+            esac
+            echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
+            echo "race scope: $SCOPE ($pkgs)"
             exit 0
           fi
           git fetch --no-tags origin "${BASE_REF}"
@@ -642,18 +619,13 @@ jobs:
           # shellcheck disable=SC2086
           printf '%s\n' ${PKGS}
 
-      # The split on the run line below is intentional, for the same reason
-      # as in the resolution step above.
       - name: Test with race detector
         if: steps.pkgs.outputs.pkgs != ''
         env:
           PKGS: ${{ steps.pkgs.outputs.pkgs }}
-        # Directive must live inside the script: actionlint extracts the
-        # run value and lints it standalone, so a comment above `run:` is
-        # not part of the script it checks (run 48970715836 proved this).
         run: |
-          # shellcheck disable=SC2086
-          go test -race -count=1 -timeout 30m ${PKGS}
+          read -ra packages <<< "$PKGS"
+          go test -race -count=1 -timeout 45m "${packages[@]}"
 
   # Unit tests exercise handlers with a hand-built router, so they cannot see a
   # regression in the wiring that production actually mounts: a route

@@ -10,6 +10,10 @@
 - Coolify builds local/9router-go:latest from the VPS checkout. Keep GO_VERSION in both the saved and rendered Compose build arguments aligned with scripts/go-version.sh.
 - Preserve the running image as local/9router-go:rollback and back up the persistent SQLite database before upgrades. Check /api/health, /api/version, the running image ID and direct model responses after rollout.
 
+## CI
+Push and nightly race checks run chat and all other packages on separate runners. Keep both checks enabled and retain the changed-package scope on pull requests. The per-package timeout is 45 minutes in CI and make test-race.
+
 ## Recent checkpoints
+- 2026-12-28. Split the race check after chat exceeded 30 minutes in run 52238102275. actionlint and the package selection checks passed locally (1 chat + 98 others, no overlap). PR simulations covered Go and non-Go changes.
 - 2026-12-28. Synced stable v1.9.21 (c0c9eb46). Production code matches the tag. Web build, Go 1.27.5 vet and full tests passed on Linux with a native PATH. Windows full suite has platform failures. VPS and Windows SQLite backups passed quick_check. Windows stable health and Hydrogen chat passed. Keep private provider experiments outside main.
 - 2026-12-20. Integrated upstream v1.9.20-exp.9. Go 1.27.5. Compose configuration validation, SQLite backup quick_check, workflow YAML parsing, Bash syntax and simulated deploy success and rollback passed. Live rollout and Go tests run after push.

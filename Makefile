@@ -177,7 +177,7 @@ test-short:
 	go test ./...
 
 # test-race runs the full ./... sweep — the push/nightly form of CI's Race
-# detector job (20m timeout to match the per-package ceiling CI uses there).
+# detector job (45m timeout to match the per-package ceiling CI uses there).
 # On a PR, CI races only the packages the PR changes, so this target is the
 # one to run when a change's blast radius is in doubt. -race needs cgo, so
 # it stays out of `test` and `test-short`: a toolchain without a C compiler
@@ -186,7 +186,7 @@ test-short:
 # stay skipped.
 ## test-race — run all unit tests under the race detector
 test-race:
-	go test -race -count=1 -timeout 20m ./...
+	go test -race -count=1 -timeout 45m ./...
 
 # Live upstream tests hit real providers with your own credentials from
 # ~/.9router/db/data.sqlite. They are skipped everywhere else on purpose: the
