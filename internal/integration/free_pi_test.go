@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	json "encoding/json/v2"
 )
@@ -18,7 +19,7 @@ import (
 // refuses a credential it can see has expired, so a fixture without one would
 // never reach upstream — which would make these tests pass for the wrong reason.
 func freePiToken(sub string) string {
-	claims, _ := json.Marshal(map[string]any{"sub": sub, "exp": 4102444800}) // 2100-01-01
+	claims, _ := json.Marshal(map[string]any{"sub": sub, "exp": time.Now().Add(time.Hour).Unix()})
 	return "hdr." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
 }
 

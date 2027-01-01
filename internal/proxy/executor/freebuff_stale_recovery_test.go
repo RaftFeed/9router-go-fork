@@ -26,7 +26,7 @@ func TestForwardFreebuff_StaleSessionRecoveryReclaimsAndRetries(t *testing.T) {
 		case r.URL.Path == freebuffAdmissionPath:
 			atomic.AddInt64(&admissionCalls, 1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"active","instanceId":"inst-stale-1","expiresAt":"2099-01-01T00:00:00Z"}`))
+			_, _ = w.Write([]byte(`{"status":"active","instanceId":"inst-stale-1","expiresAt":"` + freebuffTestExpiry() + `"}`))
 		case r.URL.Path == freebuffRunPath:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"runId":"run-stale-1"}`))

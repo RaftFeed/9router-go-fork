@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ChatGPT (SIWC) authorize: the redirect URI is the registered loopback, the
@@ -129,7 +130,7 @@ func TestChatGptVerifyIdentity(t *testing.T) {
 		"aud":   "oaiapp_abc123",
 		"sub":   "user-1",
 		"email": "dev@example.com",
-		"exp":   4102444800,
+		"exp":   time.Now().Add(time.Hour).Unix(),
 		"nonce": "nonce-1",
 	}
 	subject, email, err := chatgptVerifyIdentity(makeToken(base), "oaiapp_abc123", "nonce-1")

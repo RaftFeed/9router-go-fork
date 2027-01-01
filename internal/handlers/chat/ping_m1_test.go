@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlerutil"
@@ -126,7 +127,8 @@ func TestPingDoesNotBypassParkedDeadGrant(t *testing.T) {
 	defer dead.Close()
 
 	seedConnDB(t, database, "deepseek", "conn-dead", "sk-dead", dead.URL)
-	parkedData := `{"apiKey":"sk-dead","baseUrl":"` + dead.URL + `","oauthLockedUntil":"2099-01-01T00:00:00Z","testStatus":"reauth_required"}`
+	lockedUntil := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	parkedData := `{"apiKey":"sk-dead","baseUrl":"` + dead.URL + `","oauthLockedUntil":"` + lockedUntil + `","testStatus":"reauth_required"}`
 	if _, err := database.Exec(`UPDATE providerConnections SET data = ? WHERE id = 'conn-dead'`, parkedData); err != nil {
 		t.Fatalf("park connection: %v", err)
 	}

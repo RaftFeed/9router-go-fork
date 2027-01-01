@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy"
@@ -148,6 +149,10 @@ func TestFreebuff_RootAgentIdForModel(t *testing.T) {
 	}
 }
 
+func freebuffTestExpiry() string {
+	return time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+}
+
 func TestForwardFreebuff_FullCycle(t *testing.T) {
 	var sessionCalls int64
 	var startRunCalls int64
@@ -172,7 +177,7 @@ func TestForwardFreebuff_FullCycle(t *testing.T) {
 			_ = json.MarshalWrite(w, map[string]any{
 				"status":     "active",
 				"instanceId": "fb-inst-999",
-				"expiresAt":  "2030-01-01T00:00:00Z",
+				"expiresAt":  freebuffTestExpiry(),
 			})
 
 		case r.URL.Path == freebuffRunPath:
@@ -335,7 +340,7 @@ func TestForwardFreebuff_FullCycle(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == freebuffAdmissionPath:
-			_, _ = w.Write([]byte(`{"status":"active","instanceId":"fb-inst-999","expiresAt":"2030-01-01T00:00:00Z"}`))
+			_, _ = w.Write([]byte(`{"status":"active","instanceId":"fb-inst-999","expiresAt":"` + freebuffTestExpiry() + `"}`))
 		case r.URL.Path == freebuffRunPath:
 			var req map[string]any
 			_ = json.UnmarshalRead(r.Body, &req)
@@ -417,7 +422,7 @@ func TestFreebuff_RequestSession_ModelLocked_Recovery(t *testing.T) {
 			"currentModel": "z-ai/glm-5.3-flash",
 			"requestedModel": "z-ai/glm-5.3-flash",
 			"instanceId": "inst-recovered-123",
-			"expiresAt": "2099-01-01T00:00:00Z"
+			"expiresAt": "` + freebuffTestExpiry() + `"
 		}`))
 	}))
 	defer srv.Close()

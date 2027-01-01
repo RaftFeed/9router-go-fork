@@ -3,14 +3,13 @@ package chat
 import (
 	json "9router/proxy/internal/fastjson"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"9router/proxy/internal/providers"
 )
-
-const claudeResetClampSkewMs = 50
 
 // RED-first suite for the remaining upstream delta of decolua/9router 85e9243f
 // ("fix(claude): align OAuth fingerprint and request shaping with the CLI").
@@ -420,17 +419,19 @@ func TestParseClaudeResetMs(t *testing.T) {
 		t.Errorf("relative reset far from 120s: %d (now %d)", reset, nowMs)
 	}
 
-	// The window is capped at 7d + 1h even when the reset names 2100.
+	// A reset eight days away must be capped at 7d + 1h.
 	absurd := http.Header{}
 	absurd.Set("anthropic-ratelimit-unified-status", "rejected")
-	absurd.Set("anthropic-ratelimit-unified-reset", "4102444800") // unix seconds, year 2100
-	_, ok = parseClaudeResetMs(absurd)
-	capped, ok2 := parseClaudeResetMs(absurd)
-	if !ok || !ok2 {
+	farReset := time.Now().Add(8 * 24 * time.Hour).Unix()
+	absurd.Set("anthropic-ratelimit-unified-reset", strconv.FormatInt(farReset, 10))
+	before := time.Now().UnixMilli()
+	capped, ok := parseClaudeResetMs(absurd)
+	after := time.Now().UnixMilli()
+	if !ok {
 		t.Fatal("unix-seconds reset not parsed")
 	}
-	if capped > nowMs+int64(maxClaudeRateLimitWindowMs)+claudeResetClampSkewMs || capped <= nowMs {
-		t.Errorf("reset not clamped to the max window: %d (now %d)", capped, nowMs)
+	if capped < before+maxClaudeRateLimitWindowMs || capped > after+maxClaudeRateLimitWindowMs {
+		t.Errorf("reset %d outside expected clamp range [%d, %d]", capped, before+maxClaudeRateLimitWindowMs, after+maxClaudeRateLimitWindowMs)
 	}
 }
 

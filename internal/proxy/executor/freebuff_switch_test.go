@@ -36,7 +36,7 @@ func TestSwitchFreebuffModel_ReleasesHeldSessionThenAdmitsNewModel(t *testing.T)
 		case http.MethodPost:
 			calls = append(calls, "POST")
 			admittedModel = r.Header.Get("x-freebuff-model")
-			_, _ = w.Write([]byte(`{"status":"active","instanceId":"i-new","currentModel":"model-b","expiresAt":"2030-01-01T00:00:00Z"}`))
+			_, _ = w.Write([]byte(`{"status":"active","instanceId":"i-new","currentModel":"model-b","expiresAt":"` + freebuffTestExpiry() + `"}`))
 		default:
 			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
 		}

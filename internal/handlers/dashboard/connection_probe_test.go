@@ -375,7 +375,7 @@ func TestTestConnection_OAuthRefreshRetryOn401(t *testing.T) {
 
 	const provider = "grok-cli"
 	if err := repo.CreateProviderConnectionFull(context.Background(), "conn-grok-401", provider, "oauth", "Grok", nil,
-		`{"accessToken":"dead","refreshToken":"rt","expiresAt":"2099-01-01T00:00:00Z"}`); err != nil {
+		`{"accessToken":"dead","refreshToken":"rt","expiresAt":"`+futureRFC3339Time(time.Hour)+`"}`); err != nil {
 		t.Fatalf("create connection: %v", err)
 	}
 

@@ -295,6 +295,7 @@ func TestExtractApiKey(t *testing.T) {
 }
 
 func TestIsApiKeyExpired(t *testing.T) {
+	now := time.Now().UTC()
 	tests := []struct {
 		name      string
 		expiresAt *string
@@ -302,14 +303,14 @@ func TestIsApiKeyExpired(t *testing.T) {
 	}{
 		{"nil means no expiry", nil, false},
 		{"empty means no expiry", lo.ToPtr(""), false},
-		{"valid past RFC3339 timestamp is expired", lo.ToPtr("2020-01-01T00:00:00Z"), true},
-		{"valid future RFC3339 timestamp is not expired", lo.ToPtr("2099-01-01T00:00:00Z"), false},
+		{"valid past RFC3339 timestamp is expired", lo.ToPtr(now.Add(-time.Hour).Format(time.RFC3339)), true},
+		{"valid future RFC3339 timestamp is not expired", lo.ToPtr(now.Add(time.Hour).Format(time.RFC3339)), false},
 		{"unparseable value fails closed", lo.ToPtr("2026-13-45 99:99"), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			key := &models.APIKey{ExpiresAt: tt.expiresAt}
-			if got := isApiKeyExpired(key, time.Now()); got != tt.want {
+			if got := isApiKeyExpired(key, now); got != tt.want {
 				t.Errorf("isApiKeyExpired(expiresAt=%q) = %v, want %v", lo.FromPtr(tt.expiresAt), got, tt.want)
 			}
 		})

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -88,14 +89,15 @@ func TestRefreshChatGptToken_earliestRefreshGate(t *testing.T) {
 	defer func() { chatgptRefreshTokenURL = oldURL }()
 	chatgptRefreshTokenURL = "http://127.0.0.1:0/should-not-be-dialed"
 
-	future := time.Now().Add(time.Hour)
+	now := time.Now()
+	earliestRefresh := strconv.FormatInt(now.Add(30*time.Minute).Unix(), 10)
 	result, err := refreshChatGpt(t.Context(), &Params{
 		RefreshToken: "rt-1",
 		AccessToken:  "at-current",
-		ExpiresAt:    future,
+		ExpiresAt:    now.Add(time.Hour),
 		ProviderSpecificData: map[string]string{
 			"clientId":          "oaiapp_abc123",
-			"earliestRefreshAt": "4102444800",
+			"earliestRefreshAt": earliestRefresh,
 		},
 	})
 	if err != nil {
@@ -108,10 +110,10 @@ func TestRefreshChatGptToken_earliestRefreshGate(t *testing.T) {
 	_, err = refreshChatGpt(t.Context(), &Params{
 		RefreshToken: "rt-1",
 		AccessToken:  "at-expired",
-		ExpiresAt:    time.Now().Add(-time.Minute),
+		ExpiresAt:    now.Add(-time.Minute),
 		ProviderSpecificData: map[string]string{
 			"clientId":          "oaiapp_abc123",
-			"earliestRefreshAt": "4102444800",
+			"earliestRefreshAt": earliestRefresh,
 		},
 	})
 	if err == nil {
